@@ -1,7 +1,57 @@
 import { uploadSpreadsheet } from "../middleware/spreadsheetUpload.js";
 import { parseCSV, parseExcel, processImport } from "../services/bulkImportService.js";
+import { getBillServiceStats, syncRemindersFromBills } from "../services/reminderService.js";
 import Bill from "../models/billSchema.js";
 import { logger } from "../config/logger.js";
+
+const VALID_STATUSES = ["pending", "paid", "overdue", "cancelled"];
+const MAX_PAGE_SIZE = 200;
+const MAX_EXPORT_ROWS = 50000;
+
+const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const toDate = (value, endOfDay = false) => {
+    if (!value) return null;
+    const date = new Date(value);
+    if (isNaN(date.getTime())) return null;
+    if (endOfDay) date.setHours(23, 59, 59, 999);
+    else date.setHours(0, 0, 0, 0);
+    return date;
+};
+
+/** Shared filter builder so the table and the export always agree. */
+const buildBillFilter = (query = {}) => {
+    const filter = {};
+
+    if (query.status && VALID_STATUSES.includes(query.status)) {
+        filter.status = query.status;
+    }
+
+    if (query.serviceName && String(query.serviceName).trim()) {
+        filter.serviceName = { $regex: `^\\s*${escapeRegex(String(query.serviceName).trim())}\\s*$`, $options: "i" };
+    }
+
+    if (query.search && String(query.search).trim()) {
+        const term = escapeRegex(String(query.search).trim());
+        filter.$or = [
+            { customerName: { $regex: term, $options: "i" } },
+            { phoneNo: { $regex: term, $options: "i" } },
+            { billId: { $regex: term, $options: "i" } },
+            { serviceName: { $regex: term, $options: "i" } }
+        ];
+    }
+
+    if (query.startDate || query.endDate) {
+        const range = {};
+        const start = toDate(query.startDate);
+        const end = toDate(query.endDate, true);
+        if (start) range.$gte = start;
+        if (end) range.$lte = end;
+        if (Object.keys(range).length) filter.billDate = range;
+    }
+
+    return filter;
+};
 
 export const importBills = async (req, res, next) => {
     try {
@@ -25,6 +75,10 @@ export const importBills = async (req, res, next) => {
                     return res.status(400).json({ ok: false, message: "Unsupported file format. Use CSV or Excel." });
                 }
 
+                if (!records.length) {
+                    return res.status(400).json({ ok: false, message: "The file is empty or has no data rows" });
+                }
+
                 const result = await processImport(records);
                 res.json({ ok: true, data: result });
             } catch (serviceErr) {
@@ -39,31 +93,59 @@ export const importBills = async (req, res, next) => {
 
 export const getAllBills = async (req, res, next) => {
     try {
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 50;
+        const page = Math.max(1, parseInt(req.query.page) || 1);
+        const limit = Math.min(MAX_PAGE_SIZE, Math.max(1, parseInt(req.query.limit) || 20));
         const skip = (page - 1) * limit;
-        const filter = {};
-        if (req.query.status) filter.status = req.query.status;
-        if (req.query.serviceName) filter.serviceName = { $regex: req.query.serviceName, $options: "i" };
-        if (req.query.search) {
-            filter.$or = [
-                { customerName: { $regex: req.query.search, $options: "i" } },
-                { phoneNo: { $regex: req.query.search, $options: "i" } },
-                { billId: { $regex: req.query.search, $options: "i" } }
-            ];
-        }
-        if (req.query.startDate || req.query.endDate) {
-            filter.billDate = {};
-            if (req.query.startDate) filter.billDate.$gte = new Date(req.query.startDate);
-            if (req.query.endDate) filter.billDate.$lte = new Date(req.query.endDate);
-        }
+        const filter = buildBillFilter(req.query);
 
         const [bills, total] = await Promise.all([
-            Bill.find(filter).sort({ billDate: -1 }).skip(skip).limit(limit),
+            Bill.find(filter).sort({ billDate: -1, createdAt: -1 }).skip(skip).limit(limit),
             Bill.countDocuments(filter)
         ]);
 
-        res.json({ ok: true, data: bills, pagination: { page, limit, total, pages: Math.ceil(total / limit) } });
+        res.json({
+            ok: true,
+            data: bills,
+            pagination: { page, limit, total, pages: Math.ceil(total / limit) || 0 }
+        });
+    } catch (error) {
+        next(error);
+    }
+};
+
+/** Distinct service names from the bills collection (for filter dropdowns). */
+export const getBillServices = async (req, res, next) => {
+    try {
+        const data = await getBillServiceStats();
+        res.json({ ok: true, data });
+    } catch (error) {
+        next(error);
+    }
+};
+
+/** Every bill matching the current filters, for Excel export. */
+export const exportBills = async (req, res, next) => {
+    try {
+        const filter = buildBillFilter(req.query);
+        const total = await Bill.countDocuments(filter);
+        const bills = await Bill.find(filter)
+            .sort({ billDate: -1, createdAt: -1 })
+            .limit(MAX_EXPORT_ROWS)
+            .lean();
+
+        res.json({
+            ok: true,
+            data: bills.map((bill) => ({
+                billId: bill.billId,
+                customerName: bill.customerName,
+                phoneNo: bill.phoneNo,
+                serviceName: bill.serviceName,
+                amount: bill.amount,
+                billDate: bill.billDate,
+                status: bill.status
+            })),
+            total
+        });
     } catch (error) {
         next(error);
     }
@@ -76,7 +158,7 @@ export const getImportStats = async (req, res, next) => {
                 $group: {
                     _id: null,
                     total: { $sum: 1 },
-                    totalAmount: { $sum: "$amount" },
+                    totalAmount: { $sum: { $cond: [{ $ne: ["$status", "cancelled"] }, "$amount", 0] } },
                     avgAmount: { $avg: "$amount" },
                     pending: { $sum: { $cond: [{ $eq: ["$status", "pending"] }, 1, 0] } },
                     paid: { $sum: { $cond: [{ $eq: ["$status", "paid"] }, 1, 0] } },
@@ -87,6 +169,7 @@ export const getImportStats = async (req, res, next) => {
         ]);
 
         const topServices = await Bill.aggregate([
+            { $match: { status: { $ne: "cancelled" } } },
             { $group: { _id: "$serviceName", count: { $sum: 1 }, totalAmount: { $sum: "$amount" } } },
             { $sort: { count: -1 } },
             { $limit: 5 }
@@ -108,6 +191,7 @@ export const deleteBill = async (req, res, next) => {
     try {
         const bill = await Bill.findByIdAndDelete(req.params.id);
         if (!bill) return res.status(404).json({ ok: false, message: "Bill not found" });
+        await syncRemindersFromBills().catch((error) => logger.error("Reminder sync after delete failed:", error.message));
         res.json({ ok: true, message: "Bill deleted" });
     } catch (error) {
         next(error);
@@ -117,12 +201,153 @@ export const deleteBill = async (req, res, next) => {
 export const updateBillStatus = async (req, res, next) => {
     try {
         const { status } = req.body;
-        if (!["pending", "paid", "overdue", "cancelled"].includes(status)) {
+        if (!VALID_STATUSES.includes(status)) {
             return res.status(400).json({ ok: false, message: "Invalid status" });
         }
         const bill = await Bill.findByIdAndUpdate(req.params.id, { status }, { new: true });
         if (!bill) return res.status(404).json({ ok: false, message: "Bill not found" });
+        await syncRemindersFromBills().catch((error) => logger.error("Reminder sync after status change failed:", error.message));
         res.json({ ok: true, data: bill });
+    } catch (error) {
+        next(error);
+    }
+};
+
+/**
+ * Per customer + per service reminder list.
+ * A customer is due when the last bill for that service is at least
+ * `reminderDays` old (configured in ServiceReminder).
+ */
+const buildReminderPipeline = (query = {}) => {
+    const match = { status: { $ne: "cancelled" } };
+
+    if (query.serviceName && String(query.serviceName).trim()) {
+        const term = escapeRegex(String(query.serviceName).trim());
+        match.serviceName = { $regex: `^\\s*${term}\\s*$`, $options: "i" };
+    }
+
+    if (query.search && String(query.search).trim()) {
+        const term = escapeRegex(String(query.search).trim());
+        match.$or = [
+            { customerName: { $regex: term, $options: "i" } },
+            { phoneNo: { $regex: term, $options: "i" } }
+        ];
+    }
+
+    if (query.startDate || query.endDate) {
+        const range = {};
+        const start = toDate(query.startDate);
+        const end = toDate(query.endDate, true);
+        if (start) range.$gte = start;
+        if (end) range.$lte = end;
+        if (Object.keys(range).length) match.billDate = range;
+    }
+
+    const pipeline = [
+        { $match: match },
+        {
+            $group: {
+                _id: {
+                    serviceKey: { $toLower: { $trim: { input: "$serviceName" } } },
+                    phoneNo: "$phoneNo"
+                },
+                customerName: { $last: "$customerName" },
+                phoneNo: { $first: "$phoneNo" },
+                serviceName: { $last: "$serviceName" },
+                lastBillDate: { $max: "$billDate" },
+                visitCount: { $sum: 1 },
+                totalSpent: { $sum: "$amount" }
+            }
+        },
+        {
+            $addFields: {
+                daysSince: {
+                    $floor: { $divide: [{ $subtract: ["$$NOW", "$lastBillDate"] }, 86400000] }
+                }
+            }
+        },
+        {
+            $lookup: {
+                from: "servicereminders",
+                localField: "_id.serviceKey",
+                foreignField: "serviceKey",
+                as: "reminder"
+            }
+        },
+        { $unwind: { path: "$reminder", preserveNullAndEmptyArrays: true } },
+        {
+            $addFields: {
+                reminderDays: { $ifNull: ["$reminder.reminderDays", 30] },
+                reminderActive: { $ifNull: ["$reminder.isActive", true] }
+            }
+        },
+        { $addFields: { isDue: { $gte: ["$daysSince", "$reminderDays"] } } }
+    ];
+
+    const daysMin = parseInt(query.daysMin);
+    const daysMax = parseInt(query.daysMax);
+    const daysMatch = {};
+    if (!isNaN(daysMin)) daysMatch.$gte = daysMin;
+    if (!isNaN(daysMax)) daysMatch.$lte = daysMax;
+
+    const postMatch = {};
+    if (Object.keys(daysMatch).length) postMatch.daysSince = daysMatch;
+    if (query.dueOnly === "true") postMatch.isDue = true;
+    if (query.includeInactive !== "true") postMatch.reminderActive = true;
+    if (Object.keys(postMatch).length) pipeline.push({ $match: postMatch });
+
+    pipeline.push({ $sort: { daysSince: -1, customerName: 1 } });
+
+    return pipeline;
+};
+
+const REMINDER_PROJECTION = {
+    _id: 0,
+    customerName: 1,
+    phoneNo: 1,
+    serviceName: 1,
+    lastBillDate: 1,
+    daysSince: 1,
+    reminderDays: 1,
+    visitCount: 1,
+    totalSpent: 1,
+    isDue: 1
+};
+
+export const getBillReminders = async (req, res, next) => {
+    try {
+        const page = Math.max(1, parseInt(req.query.page) || 1);
+        const limit = Math.min(MAX_PAGE_SIZE, Math.max(1, parseInt(req.query.limit) || 20));
+        const skip = (page - 1) * limit;
+
+        const pipeline = buildReminderPipeline(req.query);
+        pipeline.push({
+            $facet: {
+                data: [{ $skip: skip }, { $limit: limit }, { $project: REMINDER_PROJECTION }],
+                totalCount: [{ $count: "count" }]
+            }
+        });
+
+        const [result = { data: [], totalCount: [] }] = await Bill.aggregate(pipeline);
+        const total = result.totalCount?.[0]?.count || 0;
+
+        res.json({
+            ok: true,
+            data: result.data || [],
+            pagination: { page, limit, total, pages: Math.ceil(total / limit) || 0 }
+        });
+    } catch (error) {
+        next(error);
+    }
+};
+
+export const exportBillReminders = async (req, res, next) => {
+    try {
+        const pipeline = buildReminderPipeline(req.query);
+        pipeline.push({ $limit: MAX_EXPORT_ROWS }, { $project: REMINDER_PROJECTION });
+
+        const data = await Bill.aggregate(pipeline);
+        res.json({ ok: true, data, total: data.length });
     } catch (error) {
         next(error);
     }
@@ -131,14 +356,11 @@ export const updateBillStatus = async (req, res, next) => {
 export const exportAllRanking = async (req, res, next) => {
     try {
         const { type } = req.params;
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 10;
-        const skip = (page - 1) * limit;
 
         const twelveMonthsAgo = new Date();
         twelveMonthsAgo.setMonth(twelveMonthsAgo.getMonth() - 12);
 
-        const matchStage = { billDate: { $gte: twelveMonthsAgo } };
+        const matchStage = { billDate: { $gte: twelveMonthsAgo }, status: { $ne: "cancelled" } };
 
         let sortField = "visitCount";
         if (type === "avg-spent") sortField = "avgSpent";
@@ -163,8 +385,7 @@ export const exportAllRanking = async (req, res, next) => {
                 }
             },
             { $sort: { [sortField]: -1 } },
-            { $skip: skip },
-            { $limit: limit },
+            { $limit: MAX_EXPORT_ROWS },
             {
                 $project: {
                     _id: 0,
@@ -182,11 +403,7 @@ export const exportAllRanking = async (req, res, next) => {
 
         const data = await Bill.aggregate(pipeline);
 
-        res.json({
-            ok: true,
-            data,
-            total: data.length
-        });
+        res.json({ ok: true, data, total: data.length });
     } catch (error) {
         next(error);
     }
@@ -195,14 +412,14 @@ export const exportAllRanking = async (req, res, next) => {
 export const getCustomerRanking = async (req, res, next) => {
     try {
         const { type } = req.params;
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 10;
+        const page = Math.max(1, parseInt(req.query.page) || 1);
+        const limit = Math.min(MAX_PAGE_SIZE, Math.max(1, parseInt(req.query.limit) || 10));
         const skip = (page - 1) * limit;
 
         const twelveMonthsAgo = new Date();
         twelveMonthsAgo.setMonth(twelveMonthsAgo.getMonth() - 12);
 
-        const matchStage = { billDate: { $gte: twelveMonthsAgo } };
+        const matchStage = { billDate: { $gte: twelveMonthsAgo }, status: { $ne: "cancelled" } };
 
         let sortField = "visitCount";
         if (type === "avg-spent") sortField = "avgSpent";
@@ -254,8 +471,8 @@ export const getCustomerRanking = async (req, res, next) => {
         ];
 
         const [result] = await Bill.aggregate(aggregationPipeline);
-        const data = result.data || [];
-        const total = result.totalCount[0]?.count || 0;
+        const data = result?.data || [];
+        const total = result?.totalCount?.[0]?.count || 0;
 
         res.json({
             ok: true,
@@ -264,7 +481,7 @@ export const getCustomerRanking = async (req, res, next) => {
                 page,
                 limit,
                 total,
-                pages: Math.ceil(total / limit)
+                pages: Math.ceil(total / limit) || 0
             }
         });
     } catch (error) {
@@ -281,7 +498,7 @@ export const getCustomerInsights = async (req, res, next) => {
         const phonePattern = cleaned.length === 10 ? `91${cleaned}` : cleaned;
 
         const bills = await Bill.find({
-            phoneNo: { $regex: phonePattern, $options: "i" }
+            phoneNo: { $regex: escapeRegex(phonePattern), $options: "i" }
         }).sort({ billDate: -1 });
 
         if (bills.length === 0) {

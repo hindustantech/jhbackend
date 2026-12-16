@@ -2,32 +2,103 @@ import { parse } from "csv-parse/sync";
 import xlsx from "xlsx";
 import Bill from "../models/billSchema.js";
 import { logger } from "../config/logger.js";
+import { syncRemindersFromBills } from "./reminderService.js";
 
-function normalizePhone(phone) {
-    if (!phone) return "";
-    let cleaned = String(phone).replace(/[\s\-()]/g, "");
-    if (cleaned.endsWith(".0")) cleaned = cleaned.slice(0, -2);
-    if (!cleaned.startsWith("+91") && cleaned.length === 10) cleaned = "+91" + cleaned;
-    if (!cleaned.startsWith("+")) cleaned = "+" + cleaned;
-    return cleaned;
+const VALID_STATUSES = ["pending", "paid", "overdue", "cancelled"];
+
+/** lower-case, collapse separators so "Phone No." / "phone_no" / "Phone No " match. */
+const normalizeHeader = (key) =>
+    String(key || "")
+        .replace(/\uFEFF/g, "")
+        .trim()
+        .toLowerCase()
+        .replace(/\([^)]*\)/g, " ")
+        .replace(/[\s_\-./]+/g, " ")
+        .trim();
+
+const HEADER_ALIASES = {
+    billId: ["billid", "bill id", "billno", "bill no", "bill number", "invoice", "invoice id", "invoice no", "invoice number", "id"],
+    customerName: ["customername", "customer name", "customer", "name", "client", "client name", "guest", "guest name"],
+    phoneNo: ["phoneno", "phone no", "phone", "phone number", "mobile", "mobile no", "mobile number", "contact", "contact no", "contact number", "whatsapp"],
+    serviceName: ["servicename", "service name", "service", "services", "service type", "servicetype", "service type name", "item", "item name"],
+    amount: ["amount", "total", "total amount", "bill amount", "price", "paid", "paid amount", "net amount", "grand total"],
+    billDate: ["billdate", "bill date", "date", "invoice date", "visit date", "created at", "createdat"],
+    status: ["status", "payment status", "paid status"]
+};
+
+const buildAliasLookup = () => {
+    const lookup = new Map();
+    for (const [field, aliases] of Object.entries(HEADER_ALIASES)) {
+        for (const alias of aliases) lookup.set(alias, field);
+    }
+    return lookup;
+};
+
+const ALIAS_LOOKUP = buildAliasLookup();
+
+/** Maps arbitrary spreadsheet headers onto the fields we understand. */
+export function normalizeRecord(record) {
+    const mapped = {};
+    for (const [key, value] of Object.entries(record)) {
+        const field = ALIAS_LOOKUP.get(normalizeHeader(key));
+        if (!field) continue;
+        // First non-empty value wins when a file has duplicate columns.
+        if (mapped[field] === undefined || mapped[field] === "") {
+            mapped[field] = value;
+        }
+    }
+    return mapped;
 }
 
-function parseDate(value) {
-    if (!value) return new Date();
-    if (value instanceof Date) return value;
+export function normalizePhone(input) {
+    if (input === null || input === undefined) return "";
+    let digits = String(input).replace(/\D/g, "");
+    if (!digits) return "";
+    if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
+    else if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
+    if (digits.length === 10) return `+91${digits}`;
+    return `+${digits}`;
+}
+
+export function parseAmount(value) {
+    if (value === null || value === undefined || value === "") return NaN;
+    if (typeof value === "number") return value;
+    const cleaned = String(value)
+        .replace(/[₹$,]/g, "")
+        .replace(/rs\.?/gi, "")
+        .replace(/\s/g, "");
+    if (!cleaned) return NaN;
+    const amount = Number.parseFloat(cleaned);
+    return Number.isFinite(amount) ? amount : NaN;
+}
+
+export function parseDate(value) {
+    if (value === null || value === undefined || value === "") return new Date();
+    if (value instanceof Date) return isNaN(value.getTime()) ? new Date() : value;
+
+    if (typeof value === "number" && Number.isFinite(value)) {
+        // Excel serial date (days since 1899-12-30).
+        const millis = Math.round((value - 25569) * 86400 * 1000);
+        const fromSerial = new Date(millis);
+        return isNaN(fromSerial.getTime()) ? new Date() : fromSerial;
+    }
+
     const str = String(value).trim();
-    if (/^\d{4}-\d{2}-\d{2}/.test(str)) return new Date(str);
-    if (/^\d{2}\/\d{2}\/\d{4}$/.test(str)) {
-        const [d, m, y] = str.split("/");
-        return new Date(`${y}-${m}-${d}`);
-    }
-    if (/^\d{2}-\d{2}-\d{4}$/.test(str)) {
-        const [d, m, y] = str.split("-");
-        return new Date(`${y}-${m}-${d}`);
-    }
+    if (!str) return new Date();
+
+    // 15/01/2024, 15-01-2024, 15.01.2024 (day first, as used in India)
+    let match = str.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/);
+    if (match) return new Date(Number(match[3]), Number(match[2]) - 1, Number(match[1]));
+
+    // 2024-01-15 / 2024/01/15
+    match = str.match(/^(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})/);
+    if (match) return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+
     const parsed = new Date(str);
     return isNaN(parsed.getTime()) ? new Date() : parsed;
 }
+
+const isValidDate = (date) => date instanceof Date && !isNaN(date.getTime());
 
 export function parseCSV(buffer) {
     return parse(buffer, {
@@ -40,98 +111,147 @@ export function parseCSV(buffer) {
 }
 
 export function parseExcel(buffer) {
-    const workbook = xlsx.read(buffer, { type: "buffer" });
+    const workbook = xlsx.read(buffer, { type: "buffer", cellDates: true });
     const sheetName = workbook.SheetNames[0];
+    if (!sheetName) return [];
     const worksheet = workbook.Sheets[sheetName];
-    return xlsx.utils.sheet_to_json(worksheet);
+    return xlsx.utils.sheet_to_json(worksheet, { defval: "", raw: true });
 }
 
-function validateRecord(record, index) {
+function validateRecord(rawRecord, index) {
+    const record = normalizeRecord(rawRecord);
     const errors = [];
-    const customerName = record.customerName || record["Customer Name"] || record["customer_name"] || record.name || "";
-    const phoneNo = record.phoneNo || record["Phone No"] || record["Phone"] || record.phone || record["Phone Number"] || "";
-    const serviceName = record.serviceName || record["Service Name"] || record["Service"] || record.service || record["ServiceType"] || "";
-    const amount = record.amount || record["Amount"] || record["Total"] || record.total || record.price || record["Price"] || "";
-    const billDate = record.billDate || record["Bill Date"] || record["Date"] || record.date || record["Invoice Date"] || "";
-    const status = record.status || record["Status"] || "pending";
-    const billId = record.billId || record["Bill ID"] || record["bill_id"] || record.BillId || "";
 
-    if (!customerName) errors.push("Missing customerName");
-    if (!phoneNo) errors.push("Missing phoneNo");
-    if (!serviceName) errors.push("Missing serviceName");
-    if (!amount || isNaN(parseFloat(amount))) errors.push("Invalid amount");
-    if (!billId) errors.push("Missing billId");
+    const customerName = String(record.customerName ?? "").trim();
+    const phoneRaw = record.phoneNo;
+    const serviceName = String(record.serviceName ?? "").trim();
+    const amount = parseAmount(record.amount);
+    const billId = String(record.billId ?? "").trim();
+    const rawStatus = String(record.status ?? "").trim().toLowerCase();
+    const status = VALID_STATUSES.includes(rawStatus) ? rawStatus : "pending";
+
+    if (!customerName) errors.push("Missing customer name");
+    const phoneNo = normalizePhone(phoneRaw);
+    if (!phoneNo) errors.push("Missing phone number");
+    else if (phoneNo.length < 11) errors.push("Phone number looks too short");
+    if (!serviceName) errors.push("Missing service name");
+    if (!Number.isFinite(amount)) errors.push("Invalid amount");
+    else if (amount < 0) errors.push("Amount cannot be negative");
+    if (!billId) errors.push("Missing bill ID");
+
+    const billDate = parseDate(record.billDate);
+    if (!isValidDate(billDate)) errors.push("Invalid bill date");
 
     return {
         errors,
+        row: index + 1,
+        rawRecord,
         normalized: {
-            customerName: String(customerName).trim(),
-            phoneNo: normalizePhone(phoneNo),
-            serviceName: String(serviceName).trim(),
-            amount: parseFloat(amount) || 0,
-            billDate: parseDate(billDate),
-            status: ["pending", "paid", "overdue", "cancelled"].includes(status) ? status : "pending",
-            billId: String(billId).trim()
+            billId,
+            customerName,
+            phoneNo,
+            serviceName,
+            amount: Number.isFinite(amount) ? amount : 0,
+            billDate,
+            status
         }
     };
 }
 
 export async function processImport(records) {
+    if (!Array.isArray(records) || records.length === 0) {
+        return {
+            totalRecords: 0,
+            imported: 0,
+            failed: 0,
+            skipped: 0,
+            duplicates: [],
+            errors: [],
+            reminders: { total: 0, active: 0, deactivated: 0 }
+        };
+    }
+
+    const evaluated = records.map((record, index) => validateRecord(record, index));
+
+    // One database round-trip for all bill IDs in the file.
+    const billIdsInFile = evaluated
+        .filter((row) => row.errors.length === 0)
+        .map((row) => row.normalized.billId);
+
+    const existing = billIdsInFile.length
+        ? await Bill.find({ billId: { $in: billIdsInFile } }).select("billId").lean()
+        : [];
+    const existingIds = new Set(existing.map((bill) => bill.billId));
+
     const validRecords = [];
     const rowErrors = [];
     const skippedBillIds = [];
-    const allBillIds = records.map((record) => {
-        const { normalized } = validateRecord(record, records.indexOf(record));
-        return normalized.billId;
-    }).filter((id) => id);
+    const seenInFile = new Set();
+    let validationFailures = 0;
 
-    const dbBillIds = new Set(
-        (await Bill.find({ billId: { $in: [...allBillIds] } })).map((bill) => bill.billId)
-    );
-
-    records.forEach((record, index) => {
-        const { errors, normalized } = validateRecord(record, index);
-        if (errors.length > 0) {
-            rowErrors.push({ row: index + 1, data: record, errors });
-            return;
+    for (const row of evaluated) {
+        if (row.errors.length > 0) {
+            validationFailures += 1;
+            rowErrors.push({ row: row.row, data: row.rawRecord, errors: row.errors });
+            continue;
         }
 
-        const { billId } = normalized;
-        const isDuplicateInFile = allBillIds.filter((id, i) => i !== index).includes(billId);
-        const isDuplicateInDb = dbBillIds.has(billId);
+        const { billId } = row.normalized;
 
-        if (isDuplicateInFile) {
+        if (seenInFile.has(billId)) {
             skippedBillIds.push(billId);
-            rowErrors.push({ row: index + 1, data: record, errors: ["Duplicate billId in file"] });
-            return;
+            continue;
         }
+        seenInFile.add(billId);
 
-        if (isDuplicateInDb) {
+        if (existingIds.has(billId)) {
             skippedBillIds.push(billId);
-            rowErrors.push({ row: index + 1, data: record, errors: ["Duplicate billId in database"] });
-            return;
+            continue;
         }
 
-        validRecords.push({ billId, ...normalized });
-    });
+        validRecords.push(row.normalized);
+    }
 
     let inserted = [];
+    let insertFailures = 0;
+
     if (validRecords.length > 0) {
-        inserted = await Bill.insertMany(validRecords, { ordered: false }).catch((err) => {
-            if (err.insertedDocs && err.insertedDocs.length > 0) {
-                return err.insertedDocs;
+        try {
+            inserted = await Bill.insertMany(validRecords, { ordered: false });
+        } catch (error) {
+            if (Array.isArray(error.insertedDocs)) {
+                inserted = error.insertedDocs;
             }
-            logger.error("Bulk insert error:", err);
-            return [];
-        });
+            const writeErrors = Array.isArray(error.writeErrors) ? error.writeErrors : [];
+            insertFailures = writeErrors.length;
+            for (const writeError of writeErrors) {
+                rowErrors.push({
+                    row: (writeError.index ?? 0) + 1,
+                    data: validRecords[writeError.index] || null,
+                    errors: [writeError.errmsg || "Insert failed"]
+                });
+            }
+            logger.error("Bulk insert error:", error.message);
+        }
+    }
+
+    // Keep reminder settings in step with the freshly imported services.
+    let reminders = { total: 0, active: 0, deactivated: 0 };
+    if (inserted.length > 0) {
+        try {
+            reminders = await syncRemindersFromBills();
+        } catch (error) {
+            logger.error("Reminder sync after import failed:", error.message);
+        }
     }
 
     return {
         totalRecords: records.length,
         imported: inserted.length,
-        failed: rowErrors.length,
+        failed: validationFailures + insertFailures,
         skipped: skippedBillIds.length,
         duplicates: [...new Set(skippedBillIds)],
-        errors: rowErrors
+        errors: rowErrors,
+        reminders
     };
 }

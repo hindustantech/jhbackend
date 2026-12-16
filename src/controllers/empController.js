@@ -1,63 +1,120 @@
 import Emp from "../models/empSchema.js";
 import User from "../models/User.js";
 
+const EMAIL_REGEX = /^\w+([\.-]?\w+)*@\w+([\.-]?\w+)*(\.\w{2,3})+$/;
+
+/**
+ * Accepts 9876543210, 09876543210, 919876543210, +919876543210 and
+ * returns a single canonical form: +919876543210
+ */
 const normalizePhone = (phone) => {
-    const clean = phone.replace(/\s/g, "");
-    if (clean.startsWith("+91")) return clean;
-    if (clean.startsWith("91")) return `+${clean}`;
-    return `+91${clean}`;
+    let digits = String(phone || "").replace(/\D/g, "");
+    if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
+    else if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
+    return `+91${digits}`;
+};
+
+const isValidIndianPhone = (phone) => {
+    let digits = String(phone || "").replace(/\D/g, "");
+    if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
+    else if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
+    return /^[6-9]\d{9}$/.test(digits);
+};
+
+const validateLoginInput = ({ email, password }) => {
+    if (email && !EMAIL_REGEX.test(String(email).trim())) {
+        return "Please enter a valid email address";
+    }
+    if (password && String(password).length < 8) {
+        return "Password must be at least 8 characters";
+    }
+    if ((email && !password) || (!email && password)) {
+        return "Provide both email and password to create login access";
+    }
+    return null;
+};
+
+const duplicateMessage = (error) => {
+    if (error.code !== 11000) return null;
+    const field = Object.keys(error.keyPattern || error.keyValue || {})[0];
+    if (field === "empId") return "Employee with this Employee ID already exists";
+    if (field === "email") return "A user with this email already exists";
+    if (field === "mobile") return "A user with this phone number already exists";
+    return "Duplicate value. Please check the Employee ID, email and phone number";
 };
 
 export const createEmp = async (req, res, next) => {
+    let createdEmp = null;
     try {
         const { name, phone, role, specialization, empId, joinDate, email, password, permissions } = req.body;
 
-        if (!name || !phone) {
-            return res.status(400).json({ ok: false, message: "Name and phone are required" });
+        if (!name || !String(name).trim()) {
+            return res.status(400).json({ ok: false, message: "Name is required" });
+        }
+        if (!phone || !isValidIndianPhone(phone)) {
+            return res.status(400).json({ ok: false, message: "Please provide a valid 10 digit Indian mobile number" });
         }
 
-        const phoneRegex = /^\+?(91)?[6-9]\d{9}$/;
-        const cleanPhone = phone.replace(/\s/g, "");
-        if (!phoneRegex.test(cleanPhone)) {
-            return res.status(400).json({ ok: false, message: "Please provide a valid Indian phone number" });
+        const wantsLogin = Boolean(email || password);
+        if (wantsLogin) {
+            const loginError = validateLoginInput({ email, password });
+            if (loginError) return res.status(400).json({ ok: false, message: loginError });
         }
 
         const normalizedPhone = normalizePhone(phone);
+        const cleanEmpId = String(empId || "").trim();
 
-        let userId = null;
-
-        if (email && password) {
-            const existingUser = await User.findOne({ $or: [{ email }, { mobile: normalizedPhone }] });
-            if (existingUser) {
-                return res.status(400).json({ ok: false, message: "User with this email or phone already exists" });
+        if (cleanEmpId) {
+            const existingEmpId = await Emp.findOne({ empId: cleanEmpId }).select("_id");
+            if (existingEmpId) {
+                return res.status(409).json({ ok: false, message: "Employee with this Employee ID already exists" });
             }
-
-            const user = await User.create({
-                name,
-                email,
-                mobile: normalizedPhone,
-                password,
-                role: "employee",
-                permissions: permissions || []
-            });
-            userId = user._id;
         }
 
-        const emp = await Emp.create({
-            name,
+        if (wantsLogin) {
+            const existingUser = await User.findOne({
+                $or: [{ email: String(email).trim().toLowerCase() }, { mobile: normalizedPhone }]
+            }).select("_id");
+            if (existingUser) {
+                return res.status(409).json({ ok: false, message: "A user with this email or phone already exists" });
+            }
+        }
+
+        createdEmp = await Emp.create({
+            name: String(name).trim(),
             phone: normalizedPhone,
             role: role || "",
             specialization: specialization || "",
-            empId: empId || "",
-            joinDate: joinDate || null,
-            userId
+            empId: cleanEmpId || undefined,
+            joinDate: joinDate || undefined
         });
 
-        res.status(201).json({ ok: true, message: "Employee created successfully", data: emp });
-    } catch (error) {
-        if (error.code === 11000) {
-            return res.status(409).json({ ok: false, message: "Employee with this empId already exists" });
+        if (wantsLogin) {
+            let createdUser = null;
+            try {
+                createdUser = await User.create({
+                    name: String(name).trim(),
+                    email: String(email).trim().toLowerCase(),
+                    mobile: normalizedPhone,
+                    password,
+                    role: "employee",
+                    permissions: Array.isArray(permissions) ? permissions : []
+                });
+                createdEmp.userId = createdUser._id;
+                await createdEmp.save();
+            } catch (userError) {
+                // Do not leave a login or employee behind when either half fails.
+                if (createdUser) await User.findByIdAndDelete(createdUser._id).catch(() => undefined);
+                await Emp.findByIdAndDelete(createdEmp._id).catch(() => undefined);
+                throw userError;
+            }
         }
+
+        const populated = await Emp.findById(createdEmp._id).populate("userId", "email role permissions");
+        return res.status(201).json({ ok: true, message: "Employee created successfully", data: populated });
+    } catch (error) {
+        const message = duplicateMessage(error);
+        if (message) return res.status(409).json({ ok: false, message });
         next(error);
     }
 };
@@ -84,6 +141,7 @@ export const getEmpById = async (req, res, next) => {
 };
 
 export const updateEmp = async (req, res, next) => {
+    let createdLogin = null;
     try {
         const { name, phone, role, specialization, empId, joinDate, email, password, permissions } = req.body;
 
@@ -92,34 +150,96 @@ export const updateEmp = async (req, res, next) => {
             return res.status(404).json({ ok: false, message: "Employee not found" });
         }
 
-        const updateData = {};
-        if (name !== undefined) updateData.name = name;
-        if (phone !== undefined) updateData.phone = normalizePhone(phone);
-        if (role !== undefined) updateData.role = role;
-        if (specialization !== undefined) updateData.specialization = specialization;
-        if (empId !== undefined) updateData.empId = empId;
-        if (joinDate !== undefined) updateData.joinDate = joinDate;
+        if (name !== undefined && !String(name).trim()) {
+            return res.status(400).json({ ok: false, message: "Name cannot be empty" });
+        }
+        if (phone !== undefined && !isValidIndianPhone(phone)) {
+            return res.status(400).json({ ok: false, message: "Please provide a valid 10 digit Indian mobile number" });
+        }
 
-        const updatedEmp = await Emp.findByIdAndUpdate(req.params.id, updateData, { new: true, runValidators: true });
+        const normalizedPhone = phone !== undefined ? normalizePhone(phone) : emp.phone;
+        const cleanEmpId = empId !== undefined ? String(empId || "").trim() : undefined;
 
-        if (emp.userId) {
-            const userUpdate = {};
-            if (email !== undefined) userUpdate.email = email;
-            if (password) userUpdate.password = password;
-            if (permissions !== undefined) userUpdate.permissions = permissions;
-            if (name !== undefined) userUpdate.name = name;
-            if (phone !== undefined) userUpdate.mobile = normalizePhone(phone);
-
-            if (Object.keys(userUpdate).length > 0) {
-                await User.findByIdAndUpdate(emp.userId, userUpdate);
+        if (cleanEmpId) {
+            const existingEmpId = await Emp.findOne({ empId: cleanEmpId, _id: { $ne: emp._id } }).select("_id");
+            if (existingEmpId) {
+                return res.status(409).json({ ok: false, message: "Employee with this Employee ID already exists" });
             }
         }
 
-        res.json({ ok: true, message: "Employee updated successfully", data: updatedEmp });
-    } catch (error) {
-        if (error.code === 11000) {
-            return res.status(409).json({ ok: false, message: "Employee with this empId already exists" });
+        const user = emp.userId ? await User.findById(emp.userId) : null;
+
+        if (user) {
+            const userUpdate = {};
+            if (email !== undefined && String(email).trim()) {
+                const cleanEmail = String(email).trim().toLowerCase();
+                if (!EMAIL_REGEX.test(cleanEmail)) {
+                    return res.status(400).json({ ok: false, message: "Please enter a valid email address" });
+                }
+                const clash = await User.findOne({ email: cleanEmail, _id: { $ne: user._id } }).select("_id");
+                if (clash) {
+                    return res.status(409).json({ ok: false, message: "A user with this email already exists" });
+                }
+                userUpdate.email = cleanEmail;
+            }
+            if (phone !== undefined) {
+                const clash = await User.findOne({ mobile: normalizedPhone, _id: { $ne: user._id } }).select("_id");
+                if (clash) {
+                    return res.status(409).json({ ok: false, message: "A user with this phone number already exists" });
+                }
+                userUpdate.mobile = normalizedPhone;
+            }
+            if (password) {
+                if (String(password).length < 8) {
+                    return res.status(400).json({ ok: false, message: "Password must be at least 8 characters" });
+                }
+                userUpdate.password = password;
+            }
+            if (permissions !== undefined) userUpdate.permissions = Array.isArray(permissions) ? permissions : [];
+            if (name !== undefined) userUpdate.name = String(name).trim();
+
+            Object.assign(user, userUpdate);
+            // save() (not findByIdAndUpdate) so the bcrypt pre-save hook runs.
+            await user.save();
+        } else if (email || password) {
+            const loginError = validateLoginInput({ email, password });
+            if (loginError) return res.status(400).json({ ok: false, message: loginError });
+
+            const cleanEmail = String(email).trim().toLowerCase();
+            const clash = await User.findOne({
+                $or: [{ email: cleanEmail }, { mobile: normalizedPhone }]
+            }).select("_id");
+            if (clash) {
+                return res.status(409).json({ ok: false, message: "A user with this email or phone already exists" });
+            }
+
+            const newUser = await User.create({
+                name: String(name || emp.name).trim(),
+                email: cleanEmail,
+                mobile: normalizedPhone,
+                password,
+                role: "employee",
+                permissions: Array.isArray(permissions) ? permissions : []
+            });
+            createdLogin = newUser;
+            emp.userId = newUser._id;
         }
+
+        if (name !== undefined) emp.name = String(name).trim();
+        if (phone !== undefined) emp.phone = normalizedPhone;
+        if (role !== undefined) emp.role = role;
+        if (specialization !== undefined) emp.specialization = specialization;
+        if (empId !== undefined) emp.empId = cleanEmpId || undefined;
+        if (joinDate !== undefined) emp.joinDate = joinDate || undefined;
+
+        await emp.save();
+
+        const populated = await Emp.findById(emp._id).populate("userId", "email role permissions");
+        res.json({ ok: true, message: "Employee updated successfully", data: populated });
+    } catch (error) {
+        if (createdLogin) await User.findByIdAndDelete(createdLogin._id).catch(() => undefined);
+        const message = duplicateMessage(error);
+        if (message) return res.status(409).json({ ok: false, message });
         next(error);
     }
 };

@@ -22,6 +22,7 @@ import offerRoutes from './routes/offerRoutes.js'
 import reviewRoutes from './routes/reviewRoutes.js'
 import empRoutes from './routes/empRoutes.js'
 import billRoutes from './routes/bulkImportRoutes.js'
+import reminderRoutes from './routes/reminderRoutes.js'
 dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -43,11 +44,11 @@ app.use(express.json());
 
 const limiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 100,
+    max: 1000,
     standardHeaders: true,
     legacyHeaders: false,
 });
-app.use(limiter);
+app.use("/api", limiter);
 
 app.use("/api/auth", authRoutes);
 app.use('/api/services', serviceRoutes);
@@ -60,6 +61,7 @@ app.use('/api/offers', offerRoutes);
 app.use('/api/reviews', reviewRoutes);
 app.use('/api/emp', empRoutes);
 app.use('/api/bills', billRoutes);
+app.use('/api/reminders', reminderRoutes);
 
 app.get("/", (req, res) => {
     res.send("jh Website is running......................Rupesh....");
