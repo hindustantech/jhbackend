@@ -38,6 +38,24 @@ export const listReminders = async (req, res, next) => {
     }
 };
 
+/** Lightweight list of active reminders for Bills / Due Customers filters. */
+export const getActiveReminderOptions = async (req, res, next) => {
+    try {
+        const filter = { isActive: true };
+        if (req.query.q && String(req.query.q).trim()) {
+            const term = String(req.query.q).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            filter.serviceName = { $regex: term, $options: "i" };
+        }
+        const data = await ServiceReminder.find(filter)
+            .select("serviceKey serviceName reminderDays")
+            .sort({ serviceName: 1 })
+            .lean();
+        res.json({ ok: true, data });
+    } catch (error) {
+        next(error);
+    }
+};
+
 export const createReminder = async (req, res, next) => {
     try {
         const serviceName = String(req.body.serviceName || "").trim();
@@ -59,25 +77,21 @@ export const createReminder = async (req, res, next) => {
             });
         }
 
-        const stats = await getServiceBillStats(serviceName);
-
         const reminder = await ServiceReminder.create({
             serviceName,
             serviceKey,
             reminderDays,
-            // A service with no bills data is created inactive until data arrives.
-            isActive: stats.billCount > 0,
-            autoInactive: stats.billCount === 0,
-            billCount: stats.billCount,
-            lastBillDate: stats.lastBillDate,
+            // All reminders are active by default; bills are not checked.
+            isActive: true,
+            autoInactive: false,
+            billCount: 0,
+            lastBillDate: null,
             notes: String(req.body.notes || "").trim()
         });
 
         res.status(201).json({
             ok: true,
-            message: stats.billCount > 0
-                ? "Reminder created"
-                : "Reminder created as inactive because no bills exist for this service yet",
+            message: "Reminder created",
             data: reminder
         });
     } catch (error) {
@@ -106,13 +120,13 @@ export const updateReminder = async (req, res, next) => {
                 return res.status(409).json({ ok: false, message: "A reminder for this service already exists" });
             }
 
+            // Bill stats are display-only; isActive is never derived from bills.
             const stats = await getServiceBillStats(serviceName);
             reminder.serviceName = serviceName;
             reminder.serviceKey = serviceKey;
             reminder.billCount = stats.billCount;
             reminder.lastBillDate = stats.lastBillDate;
-            reminder.isActive = stats.billCount > 0;
-            reminder.autoInactive = stats.billCount === 0;
+            reminder.autoInactive = false;
         }
 
         if (req.body.reminderDays !== undefined) {
@@ -124,14 +138,8 @@ export const updateReminder = async (req, res, next) => {
         }
 
         if (req.body.isActive !== undefined) {
-            if (reminder.billCount > 0) {
-                reminder.isActive = Boolean(req.body.isActive);
-                reminder.autoInactive = false;
-            } else {
-                // Never active without bill data.
-                reminder.isActive = false;
-                reminder.autoInactive = true;
-            }
+            reminder.isActive = Boolean(req.body.isActive);
+            reminder.autoInactive = false;
         }
 
         if (req.body.notes !== undefined) {

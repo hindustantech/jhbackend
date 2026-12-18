@@ -8,7 +8,9 @@
     "dev": "nodemon src/index.js",
     "test": "jest",
     "lint": "eslint src",
-    "fix:empids": "node src/scripts/fixEmpIds.js"
+    "fix:empids": "node src/scripts/fixEmpIds.js",
+    "reminders:activate": "node src/scripts/activateReminders.js",
+    "bills:servicekeys": "node src/scripts/backfillBillServiceKeys.js"
   },
   "keywords": [],
   "author": "",

@@ -10,6 +10,40 @@ export const normalizeServiceKey = (name) =>
 
 const CANCELLED = "cancelled";
 
+/** Mongo expression: lower-case, trim and collapse repeated inner spaces. */
+const collapseSpaceExpr = (input) => ({
+    $replaceAll: {
+        input: {
+            $replaceAll: {
+                input: { $replaceAll: { input, find: "  ", replacement: " " } },
+                find: "  ",
+                replacement: " "
+            }
+        },
+        find: "  ",
+        replacement: " "
+    }
+});
+
+/** Normalized service key computed from a string field (e.g. "$serviceName"). */
+export const serviceKeyExpr = (field = "$serviceName") => ({
+    $toLower: { $trim: { input: collapseSpaceExpr(field) } }
+});
+
+/** Bill's stored serviceKey when present, otherwise derived from serviceName. */
+export const billServiceKeyExpr = () => ({
+    $let: {
+        vars: { stored: { $ifNull: ["$serviceKey", ""] } },
+        in: {
+            $cond: [
+                { $gt: [{ $strLenCP: "$$stored" }, 0] },
+                "$$stored",
+                serviceKeyExpr("$serviceName")
+            ]
+        }
+    }
+});
+
 /**
  * Distinct service names from the bills collection, with bill counts and the
  * latest bill date. Rows that only differ by casing / extra spaces are merged.
@@ -19,7 +53,7 @@ export async function getBillServiceStats() {
         { $match: { status: { $ne: CANCELLED } } },
         {
             $group: {
-                _id: { $toLower: { $trim: { input: "$serviceName" } } },
+                _id: billServiceKeyExpr(),
                 serviceName: { $last: "$serviceName" },
                 billCount: { $sum: 1 },
                 lastBillDate: { $max: "$billDate" }
@@ -53,39 +87,33 @@ export async function getBillServiceStats() {
 
 /**
  * Refresh bill counts / dates on reminder rows that ALREADY EXIST.
- * Never creates a reminder: rows only come from the bulk upload or manual add.
+ * Never creates a reminder.
  *
- * - Existing row with bills data   -> billCount / lastBillDate updated;
- *                                     auto-deactivated rows are re-activated
- * - Existing row with no bills data -> auto-deactivated (manual pauses are kept)
+ * isActive is NOT driven by bills: every reminder stays active by default.
+ * Legacy rows that were auto-deactivated by the old sync are switched back on;
+ * a manual pause (autoInactive = false) is left untouched.
  */
 export async function refreshReminderStats() {
     const services = await getBillServiceStats();
     const statsByKey = new Map(services.map((service) => [service.serviceKey, service]));
 
     const reminders = await ServiceReminder.find().select(
-        "_id serviceKey lastBillDate isActive autoInactive"
+        "_id serviceKey isActive autoInactive"
     );
     const operations = [];
-    let deactivated = 0;
+    let reactivated = 0;
 
     for (const reminder of reminders) {
         const stats = statsByKey.get(reminder.serviceKey);
-        const update = { billCount: stats ? stats.billCount : 0 };
+        const update = {
+            billCount: stats ? stats.billCount : 0,
+            lastBillDate: stats ? stats.lastBillDate : null,
+            autoInactive: false
+        };
 
-        if (stats) {
-            update.lastBillDate = stats.lastBillDate;
-            if (reminder.autoInactive) {
-                update.isActive = true;
-                update.autoInactive = false;
-            }
-        } else {
-            update.lastBillDate = reminder.lastBillDate || null;
-            if (reminder.isActive) {
-                update.isActive = false;
-                update.autoInactive = true;
-                deactivated += 1;
-            }
+        if (reminder.autoInactive) {
+            update.isActive = true;
+            reactivated += 1;
         }
 
         operations.push({
@@ -103,7 +131,7 @@ export async function refreshReminderStats() {
         ServiceReminder.countDocuments({ isActive: false })
     ]);
 
-    return { total, active, inactive, deactivated };
+    return { total, active, inactive, deactivated: 0, reactivated };
 }
 
 /** Bill count + latest bill date for a single service name. */

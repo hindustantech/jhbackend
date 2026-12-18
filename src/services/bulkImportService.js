@@ -2,6 +2,7 @@ import { parse } from "csv-parse/sync";
 import xlsx from "xlsx";
 import Bill from "../models/billSchema.js";
 import { logger } from "../config/logger.js";
+import { normalizeServiceKey } from "./reminderService.js";
 
 const VALID_STATUSES = ["pending", "paid", "overdue", "cancelled"];
 
@@ -150,6 +151,7 @@ function validateRecord(rawRecord, index) {
             customerName,
             phoneNo,
             serviceName,
+            serviceKey: normalizeServiceKey(serviceName),
             amount: Number.isFinite(amount) ? amount : 0,
             billDate,
             status

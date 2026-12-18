@@ -29,9 +29,8 @@ const serviceReminderSchema = new mongoose.Schema(
             type: Boolean,
             default: true
         },
-        // true when isActive was cleared automatically because the service has
-        // no bills. A manual deactivation leaves this false so the sync does
-        // not switch it back on.
+        // true only for legacy rows auto-deactivated when there were no bills.
+        // Manual pause leaves this false, and isActive is no longer driven by bills.
         autoInactive: {
             type: Boolean,
             default: false

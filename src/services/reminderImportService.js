@@ -1,5 +1,5 @@
 import ServiceReminder from "../models/serviceReminderSchema.js";
-import { normalizeServiceKey, getBillServiceStats } from "./reminderService.js";
+import { normalizeServiceKey } from "./reminderService.js";
 import { parseCSV, parseExcel, normalizeHeader } from "./bulkImportService.js";
 import { logger } from "../config/logger.js";
 
@@ -96,7 +96,7 @@ function validateRow(rawRecord, index) {
  * - Existing name + Days     -> days updated (never a duplicate)
  * - Existing name + blank    -> left untouched, counted as skipped
  * - Duplicate names in file  -> first row wins, later rows skipped
- * - New rows get bill stats  -> inactive automatically when the service has no bills
+ * - New rows are always active (isActive = true); bills are not checked for it.
  */
 export async function processReminderImport(records) {
     if (!Array.isArray(records) || records.length === 0) {
@@ -162,23 +162,16 @@ export async function processReminderImport(records) {
 
     let imported = 0;
     if (newRows.length > 0) {
-        const statsByKey = new Map(
-            (await getBillServiceStats()).map((service) => [service.serviceKey, service])
-        );
-
-        const docs = newRows.map((row) => {
-            const stats = statsByKey.get(row.serviceKey);
-            const hasBills = Boolean(stats && stats.billCount > 0);
-            return {
-                serviceName: row.serviceName,
-                serviceKey: row.serviceKey,
-                reminderDays: row.days,
-                isActive: hasBills,
-                autoInactive: !hasBills,
-                billCount: stats?.billCount || 0,
-                lastBillDate: stats?.lastBillDate || null
-            };
-        });
+        // All reminders are active by default — isActive is never derived from bills.
+        const docs = newRows.map((row) => ({
+            serviceName: row.serviceName,
+            serviceKey: row.serviceKey,
+            reminderDays: row.days,
+            isActive: true,
+            autoInactive: false,
+            billCount: 0,
+            lastBillDate: null
+        }));
 
         try {
             const inserted = await ServiceReminder.insertMany(docs, { ordered: false });

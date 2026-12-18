@@ -1,6 +1,7 @@
 import express from "express";
 import {
     listReminders,
+    getActiveReminderOptions,
     createReminder,
     updateReminder,
     deleteReminder,
@@ -12,6 +13,7 @@ import { authorize } from "../middleware/authorizationMiddleware.js";
 const router = express.Router();
 
 router.get("/", protect, authorize("bills:manage"), listReminders);
+router.get("/active", protect, authorize("bills:manage"), getActiveReminderOptions);
 router.post("/", protect, authorize("bills:manage"), createReminder);
 router.post("/import", protect, authorize("bills:manage"), importReminders);
 router.put("/:id", protect, authorize("bills:manage"), updateReminder);
