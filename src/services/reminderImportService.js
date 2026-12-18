@@ -1,5 +1,5 @@
 import ServiceReminder from "../models/serviceReminderSchema.js";
-import { normalizeServiceKey } from "./reminderService.js";
+import { normalizeServiceKey, findBestServiceMatch } from "./reminderService.js";
 import { parseCSV, parseExcel, normalizeHeader } from "./bulkImportService.js";
 import { logger } from "../config/logger.js";
 
@@ -96,6 +96,7 @@ function validateRow(rawRecord, index) {
  * - Existing name + Days     -> days updated (never a duplicate)
  * - Existing name + blank    -> left untouched, counted as skipped
  * - Duplicate names in file  -> first row wins, later rows skipped
+ *   (case, punctuation, spacing, filler words and fuzzy 90%+ variants count)
  * - New rows are always active (isActive = true); bills are not checked for it.
  */
 export async function processReminderImport(records) {
@@ -107,52 +108,66 @@ export async function processReminderImport(records) {
     const errors = [];
     let failed = 0;
 
-    // First occurrence of a service name in the file wins.
-    const seenKeys = new Set();
-    const rows = [];
-    const skippedNames = [];
-
+    const validRows = [];
     for (const row of evaluated) {
         if (row.errors.length > 0) {
             failed += 1;
             errors.push({ row: row.row, data: row.raw, errors: row.errors });
             continue;
         }
-        if (seenKeys.has(row.serviceKey)) {
-            skippedNames.push(row.serviceName);
-            continue;
-        }
-        seenKeys.add(row.serviceKey);
-        rows.push(row);
+        validRows.push(row);
     }
 
     let updated = 0;
+    const skippedNames = [];
     const newRows = [];
+    const acceptedRows = [];
+    const updateOps = [];
 
-    if (rows.length > 0) {
-        const existing = await ServiceReminder.find({
-            serviceKey: { $in: rows.map((row) => row.serviceKey) }
-        }).select("_id serviceKey reminderDays");
-        const existingByKey = new Map(existing.map((reminder) => [reminder.serviceKey, reminder]));
+    if (validRows.length > 0) {
+        const existingReminders = await ServiceReminder.find()
+            .select("_id serviceKey serviceName reminderDays")
+            .lean();
 
-        const updateOps = [];
-        for (const row of rows) {
-            const current = existingByKey.get(row.serviceKey);
-            if (!current) {
-                newRows.push({ ...row, days: row.days ?? DEFAULT_DAYS });
+        // First occurrence in the file wins, including fuzzy equivalents
+        // (e.g. "Haircut Men" vs "Hair Cut Men").
+        const seenExistingIds = new Set();
+
+        for (const row of validRows) {
+            if (findBestServiceMatch(row.serviceName, acceptedRows)) {
+                skippedNames.push(row.serviceName);
                 continue;
             }
-            if (row.days !== null && row.days !== current.reminderDays) {
-                updateOps.push({
-                    updateOne: {
-                        filter: { _id: current._id },
-                        update: { $set: { reminderDays: row.days } }
-                    }
-                });
-                updated += 1;
-            } else {
-                skippedNames.push(row.serviceName);
+
+            const match = findBestServiceMatch(row.serviceName, existingReminders);
+            if (match) {
+                const current = match.reminder;
+                const currentId = String(current._id);
+                if (seenExistingIds.has(currentId)) {
+                    skippedNames.push(row.serviceName);
+                    continue;
+                }
+                seenExistingIds.add(currentId);
+
+                if (row.days !== null && row.days !== current.reminderDays) {
+                    updateOps.push({
+                        updateOne: {
+                            filter: { _id: current._id },
+                            update: { $set: { reminderDays: row.days } }
+                        }
+                    });
+                    updated += 1;
+                } else {
+                    skippedNames.push(row.serviceName);
+                }
+                continue;
             }
+
+            acceptedRows.push({
+                serviceKey: row.serviceKey,
+                serviceName: row.serviceName
+            });
+            newRows.push({ ...row, days: row.days ?? DEFAULT_DAYS });
         }
 
         if (updateOps.length > 0) {

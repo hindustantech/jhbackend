@@ -1,5 +1,12 @@
 import ServiceReminder from "../models/serviceReminderSchema.js";
-import { normalizeServiceKey, refreshReminderStats, getServiceBillStats } from "../services/reminderService.js";
+import {
+    normalizeServiceKey,
+    refreshReminderStats,
+    getServiceBillStats,
+    findBestServiceMatch,
+    serviceSimilarity,
+    getServiceMatchThreshold
+} from "../services/reminderService.js";
 import { parseReminderFile, processReminderImport } from "../services/reminderImportService.js";
 import { uploadSpreadsheet } from "../middleware/spreadsheetUpload.js";
 import { logger } from "../config/logger.js";
@@ -21,35 +28,90 @@ export const listReminders = async (req, res, next) => {
         if (req.query.isActive === "true" || req.query.isActive === "false") {
             filter.isActive = req.query.isActive === "true";
         }
-        if (req.query.q) {
-            filter.serviceName = { $regex: String(req.query.q).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" };
-        }
 
-        const [data, total, active, inactive] = await Promise.all([
-            ServiceReminder.find(filter).sort({ serviceName: 1 }),
-            ServiceReminder.countDocuments(filter),
+        const [all, active, inactive, totalReminders] = await Promise.all([
+            ServiceReminder.find(filter).sort({ serviceName: 1 }).lean(),
             ServiceReminder.countDocuments({ isActive: true }),
-            ServiceReminder.countDocuments({ isActive: false })
+            ServiceReminder.countDocuments({ isActive: false }),
+            ServiceReminder.countDocuments()
         ]);
 
-        res.json({ ok: true, data, total, summary: { total: await ServiceReminder.countDocuments(), active, inactive } });
+        const rawQuery = String(req.query.q || "").trim();
+        const data = rawQuery
+            ? all
+                .map((reminder) => ({ reminder, score: searchScore(rawQuery, reminder) }))
+                .filter((entry) => entry.score > 0)
+                .sort(
+                    (a, b) =>
+                        b.score - a.score ||
+                        a.reminder.serviceName.localeCompare(b.reminder.serviceName, "en", { sensitivity: "base" })
+                )
+                .map((entry) => entry.reminder)
+            : all;
+
+        res.json({ ok: true, data, total: data.length, summary: { total: totalReminders, active, inactive } });
     } catch (error) {
         next(error);
     }
 };
 
+const searchScore = (rawQuery, reminder) => {
+    const query = normalizeServiceKey(rawQuery);
+    if (!query) return 1;
+    const queryCompact = query.replace(/\s+/g, "");
+    const values = [reminder.serviceName, reminder.serviceKey]
+        .map((value) => normalizeServiceKey(value))
+        .filter(Boolean);
+
+    if (values.some((value) => value === query || value.replace(/\s+/g, "") === queryCompact)) {
+        return 1;
+    }
+    if (
+        values.some(
+            (value) =>
+                value.includes(query) ||
+                value.replace(/\s+/g, "").includes(queryCompact)
+        )
+    ) {
+        return 0.95;
+    }
+    if (queryCompact.length < 6) return 0;
+
+    const threshold = getServiceMatchThreshold();
+    const best = Math.max(
+        ...values.map((value) =>
+            value[0] === query[0] ? serviceSimilarity(query, value) : 0
+        )
+    );
+    return best >= threshold ? best : 0;
+};
+
 /** Lightweight list of active reminders for Bills / Due Customers filters. */
 export const getActiveReminderOptions = async (req, res, next) => {
     try {
-        const filter = { isActive: true };
-        if (req.query.q && String(req.query.q).trim()) {
-            const term = String(req.query.q).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            filter.serviceName = { $regex: term, $options: "i" };
-        }
-        const data = await ServiceReminder.find(filter)
+        const reminders = await ServiceReminder.find({ isActive: true })
             .select("serviceKey serviceName reminderDays")
             .sort({ serviceName: 1 })
             .lean();
+
+        // Deduplicate by canonical key defensively (rekey script merges legacy duplicates).
+        const byKey = new Map();
+        for (const reminder of reminders) {
+            const key = normalizeServiceKey(reminder.serviceName || reminder.serviceKey);
+            if (!key || byKey.has(key)) continue;
+            byKey.set(key, { ...reminder, serviceKey: key });
+        }
+
+        let data = [...byKey.values()];
+        const rawQuery = String(req.query.q || "").trim();
+        if (rawQuery) {
+            data = data
+                .map((reminder) => ({ reminder, score: searchScore(rawQuery, reminder) }))
+                .filter((entry) => entry.score > 0)
+                .sort((a, b) => b.score - a.score || a.reminder.serviceName.localeCompare(b.reminder.serviceName))
+                .map((entry) => entry.reminder);
+        }
+
         res.json({ ok: true, data });
     } catch (error) {
         next(error);
@@ -69,11 +131,14 @@ export const createReminder = async (req, res, next) => {
         }
 
         const serviceKey = normalizeServiceKey(serviceName);
-        const existing = await ServiceReminder.findOne({ serviceKey });
-        if (existing) {
+        const allReminders = await ServiceReminder.find()
+            .select("_id serviceKey serviceName reminderDays")
+            .lean();
+        const match = findBestServiceMatch(serviceName, allReminders);
+        if (match) {
             return res.status(409).json({
                 ok: false,
-                message: `A reminder for "${existing.serviceName}" already exists`
+                message: `A reminder for "${match.reminder.serviceName}" already exists`
             });
         }
 
@@ -115,9 +180,15 @@ export const updateReminder = async (req, res, next) => {
                 return res.status(400).json({ ok: false, message: "Service name is required" });
             }
             const serviceKey = normalizeServiceKey(serviceName);
-            const clash = await ServiceReminder.findOne({ serviceKey, _id: { $ne: reminder._id } }).select("_id");
+            const others = await ServiceReminder.find({ _id: { $ne: reminder._id } })
+                .select("_id serviceKey serviceName reminderDays")
+                .lean();
+            const clash = findBestServiceMatch(serviceName, others);
             if (clash) {
-                return res.status(409).json({ ok: false, message: "A reminder for this service already exists" });
+                return res.status(409).json({
+                    ok: false,
+                    message: `A reminder for "${clash.reminder.serviceName}" already exists`
+                });
             }
 
             // Bill stats are display-only; isActive is never derived from bills.

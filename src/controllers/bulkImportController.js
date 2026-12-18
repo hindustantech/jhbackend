@@ -5,7 +5,8 @@ import {
     getBillServiceStats,
     refreshReminderStats,
     normalizeServiceKey,
-    billServiceKeyExpr
+    reminderServiceKey,
+    findBestServiceMatch
 } from "../services/reminderService.js";
 import Bill from "../models/billSchema.js";
 import ServiceReminder from "../models/serviceReminderSchema.js";
@@ -27,49 +28,149 @@ const toDate = (value, endOfDay = false) => {
     return date;
 };
 
-/** "hair cut" -> /^\s*hair\s+cut\s*$/i (matches bills saved before serviceKey existed). */
-const serviceNameRegexFromKey = (key) =>
-    new RegExp(`^\\s*${String(key).split(" ").map(escapeRegex).join("\\s+")}\\s*$`, "i");
-
-/** Matches bills by stored serviceKey, or by serviceName for legacy rows without one. */
-const serviceKeyCondition = (key) => ({
-    $or: [
-        { serviceKey: key },
-        {
-            $and: [
-                { serviceKey: { $in: [null, ""] } },
-                { serviceName: serviceNameRegexFromKey(key) }
-            ]
-        }
-    ]
-});
-
-const getActiveReminders = () =>
-    ServiceReminder.find({ isActive: true })
+/** Active reminders only, deduplicated by canonical service key. */
+const getActiveReminders = async () => {
+    const reminders = await ServiceReminder.find({ isActive: true })
         .select("serviceKey serviceName reminderDays")
         .sort({ serviceName: 1 })
         .lean();
+
+    const byKey = new Map();
+    for (const reminder of reminders) {
+        const key = reminderServiceKey(reminder);
+        if (!key || byKey.has(key)) continue;
+        byKey.set(key, { ...reminder, serviceKey: key });
+    }
+    return [...byKey.values()];
+};
+
+/** Finds the active reminder for a requested serviceKey / serviceName. */
+const findReminderForRequest = (activeReminders, rawValue) => {
+    const raw = String(rawValue || "").trim();
+    const normalized = normalizeServiceKey(raw);
+    if (!normalized) return null;
+    const exact = activeReminders.find(
+        (reminder) =>
+            normalizeServiceKey(reminder.serviceKey) === normalized ||
+            normalizeServiceKey(reminder.serviceName) === normalized
+    );
+    return exact || findBestServiceMatch(raw, activeReminders)?.reminder || null;
+};
+
+const requestedReminder = (query, activeReminders) => {
+    const raw = query.serviceKey || query.serviceName;
+    if (!raw || !String(raw).trim()) return { requested: false, reminder: null };
+    return { requested: true, reminder: findReminderForRequest(activeReminders, raw) };
+};
+
+const emptyServiceIndex = () => ({
+    byRawKey: new Map(),
+    byServiceName: new Map(),
+    rawKeysByReminder: new Map(),
+    serviceNamesByReminder: new Map()
+});
+
+const addToSet = (map, key, value) => {
+    if (!map.has(key)) map.set(key, new Set());
+    map.get(key).add(value);
+};
+
+/**
+ * Maps raw bill serviceKeys and serviceNames to active reminders using
+ * canonical exact, compact (space-less) and fuzzy similarity (90–95%) matching.
+ * This keeps legacy/stale bill keys and spelling or punctuation variants working.
+ */
+const buildServiceMatchIndex = async (activeReminders = []) => {
+    const index = emptyServiceIndex();
+    if (!Array.isArray(activeReminders) || activeReminders.length === 0) return index;
+
+    const [rawKeys, serviceNames] = await Promise.all([
+        Bill.distinct("serviceKey"),
+        Bill.distinct("serviceName")
+    ]);
+
+    const resolveKey = (value) => {
+        if (typeof value !== "string" || !value.trim()) return null;
+        const match = findBestServiceMatch(value, activeReminders);
+        return match ? reminderServiceKey(match.reminder) : null;
+    };
+
+    for (const rawKey of rawKeys) {
+        const resolved = resolveKey(rawKey);
+        if (!resolved) continue;
+        index.byRawKey.set(rawKey, resolved);
+        addToSet(index.rawKeysByReminder, resolved, rawKey);
+    }
+
+    for (const serviceName of serviceNames) {
+        const resolved = resolveKey(serviceName);
+        if (!resolved) continue;
+        index.byServiceName.set(serviceName, resolved);
+        addToSet(index.serviceNamesByReminder, resolved, serviceName);
+    }
+
+    return index;
+};
+
+/** Mongo filter condition for all bills belonging to a reminder (incl. legacy). */
+const serviceConditionForReminder = (reminderKey, index) => {
+    const rawKeys = [...(index.rawKeysByReminder.get(reminderKey) || [])];
+    const serviceNames = [...(index.serviceNamesByReminder.get(reminderKey) || [])];
+    const branches = [];
+
+    if (rawKeys.length > 0) {
+        branches.push({ serviceKey: { $in: rawKeys } });
+    }
+    if (serviceNames.length > 0) {
+        branches.push({ serviceName: { $in: serviceNames } });
+    }
+
+    if (branches.length === 0) return { _id: { $in: [] } };
+    if (branches.length === 1) return branches[0];
+    return { $or: branches };
+};
+
+const hasBillsForReminder = (reminderKey, index) =>
+    (index.rawKeysByReminder.get(reminderKey)?.size || 0) > 0 ||
+    (index.serviceNamesByReminder.get(reminderKey)?.size || 0) > 0;
+
+const loadActiveReminderContext = async () => {
+    const activeReminders = await getActiveReminders();
+    const index = await buildServiceMatchIndex(activeReminders);
+    return { activeReminders, index };
+};
 
 const dueCutoff = (reminderDays, now = Date.now()) =>
     new Date(now - Number(reminderDays || 0) * DAY_MS);
 
 /** Adds reminderDays / daysSince / isDue from ACTIVE ServiceReminder rows. */
-const decorateBills = (bills, activeReminders) => {
-    const byKey = new Map(activeReminders.map((reminder) => [reminder.serviceKey, reminder]));
+const decorateBills = (bills, activeReminders, index) => {
+    const reminderByKey = new Map(activeReminders.map((reminder) => [reminderServiceKey(reminder), reminder]));
     const now = Date.now();
     return bills.map((bill) => {
-        const key = normalizeServiceKey(bill.serviceName);
-        const reminder = byKey.get(key);
+        let reminder = null;
+        if (bill.serviceKey) {
+            const resolved = index?.byRawKey?.get(bill.serviceKey);
+            if (resolved) reminder = reminderByKey.get(resolved) || null;
+        }
+        if (!reminder && bill.serviceName) {
+            const resolved = index?.byServiceName?.get(bill.serviceName);
+            if (resolved) reminder = reminderByKey.get(resolved) || null;
+        }
+        if (!reminder) {
+            reminder = findBestServiceMatch(bill.serviceName || bill.serviceKey, activeReminders)?.reminder || null;
+        }
+
         const billTime = bill.billDate ? new Date(bill.billDate).getTime() : NaN;
         const daysSince = Number.isFinite(billTime)
             ? Math.max(0, Math.floor((now - billTime) / DAY_MS))
             : null;
         return {
             ...bill,
-            serviceKey: bill.serviceKey || key,
+            serviceKey: normalizeServiceKey(bill.serviceName) || bill.serviceKey || "",
             reminderDays: reminder ? reminder.reminderDays : null,
             daysSince,
-            isDue: Boolean(reminder) && daysSince !== null && daysSince >= reminder.reminderDays
+            isDue: Boolean(reminder) && daysSince !== null && daysSince >= Number(reminder.reminderDays)
         };
     });
 };
@@ -94,7 +195,11 @@ const formatBillExportRow = (bill) => ({
  * - with a service filter: that service's reminder days (must be active)
  * - without a service filter: each bill against its own active reminder
  */
-const buildBillFilter = (query = {}, activeReminders = []) => {
+const buildBillFilter = (
+    query = {},
+    activeReminders = [],
+    index = emptyServiceIndex()
+) => {
     const filter = {};
     const conditions = [];
 
@@ -102,20 +207,18 @@ const buildBillFilter = (query = {}, activeReminders = []) => {
         filter.status = query.status;
     }
 
-    const requestedKey = normalizeServiceKey(query.serviceKey || query.serviceName);
+    const { requested, reminder: targetReminder } = requestedReminder(query, activeReminders);
     const dueOnly = query.due === "true" || query.due === "1";
 
-    if (requestedKey) {
-        if (dueOnly) {
-            const reminder = activeReminders.find((item) => item.serviceKey === requestedKey);
-            if (!reminder) {
-                conditions.push({ _id: { $in: [] } });
-            } else {
-                conditions.push(serviceKeyCondition(requestedKey));
-                conditions.push({ billDate: { $lte: dueCutoff(reminder.reminderDays) } });
-            }
+    if (requested) {
+        if (!targetReminder) {
+            conditions.push({ _id: { $in: [] } });
         } else {
-            conditions.push(serviceKeyCondition(requestedKey));
+            const reminderKey = reminderServiceKey(targetReminder);
+            conditions.push(serviceConditionForReminder(reminderKey, index));
+            if (dueOnly) {
+                conditions.push({ billDate: { $lte: dueCutoff(targetReminder.reminderDays) } });
+            }
         }
     }
 
@@ -123,19 +226,19 @@ const buildBillFilter = (query = {}, activeReminders = []) => {
         if (query.status !== "cancelled") {
             conditions.push({ status: { $ne: "cancelled" } });
         }
-        if (!requestedKey) {
-            if (activeReminders.length === 0) {
-                conditions.push({ _id: { $in: [] } });
-            } else {
-                conditions.push({
-                    $or: activeReminders.map((reminder) => ({
-                        $and: [
-                            serviceKeyCondition(reminder.serviceKey),
-                            { billDate: { $lte: dueCutoff(reminder.reminderDays) } }
-                        ]
-                    }))
+        if (!requested) {
+            const dueBranches = [];
+            for (const reminder of activeReminders) {
+                const reminderKey = reminderServiceKey(reminder);
+                if (!hasBillsForReminder(reminderKey, index)) continue;
+                dueBranches.push({
+                    $and: [
+                        serviceConditionForReminder(reminderKey, index),
+                        { billDate: { $lte: dueCutoff(reminder.reminderDays) } }
+                    ]
                 });
             }
+            conditions.push(dueBranches.length > 0 ? { $or: dueBranches } : { _id: { $in: [] } });
         }
     }
 
@@ -207,8 +310,8 @@ export const getAllBills = async (req, res, next) => {
         const page = Math.max(1, parseInt(req.query.page) || 1);
         const limit = Math.min(MAX_PAGE_SIZE, Math.max(1, parseInt(req.query.limit) || 20));
         const skip = (page - 1) * limit;
-        const activeReminders = await getActiveReminders();
-        const filter = buildBillFilter(req.query, activeReminders);
+        const { activeReminders, index } = await loadActiveReminderContext();
+        const filter = buildBillFilter(req.query, activeReminders, index);
 
         const [bills, total] = await Promise.all([
             Bill.find(filter).sort({ billDate: -1, createdAt: -1 }).skip(skip).limit(limit).lean(),
@@ -217,7 +320,7 @@ export const getAllBills = async (req, res, next) => {
 
         res.json({
             ok: true,
-            data: decorateBills(bills, activeReminders),
+            data: decorateBills(bills, activeReminders, index),
             pagination: { page, limit, total, pages: Math.ceil(total / limit) || 0 }
         });
     } catch (error) {
@@ -228,8 +331,8 @@ export const getAllBills = async (req, res, next) => {
 /** IDs of every bill matching the current filters (for Select all filtered). */
 export const getBillIds = async (req, res, next) => {
     try {
-        const activeReminders = await getActiveReminders();
-        const filter = buildBillFilter(req.query, activeReminders);
+        const { activeReminders, index } = await loadActiveReminderContext();
+        const filter = buildBillFilter(req.query, activeReminders, index);
         const bills = await Bill.find(filter)
             .sort({ billDate: -1, createdAt: -1 })
             .select("_id")
@@ -254,8 +357,8 @@ export const getBillServices = async (req, res, next) => {
 /** Every bill matching the current filters, for Excel export. */
 export const exportBills = async (req, res, next) => {
     try {
-        const activeReminders = await getActiveReminders();
-        const filter = buildBillFilter(req.query, activeReminders);
+        const { activeReminders, index } = await loadActiveReminderContext();
+        const filter = buildBillFilter(req.query, activeReminders, index);
         const total = await Bill.countDocuments(filter);
         const bills = await Bill.find(filter)
             .sort({ billDate: -1, createdAt: -1 })
@@ -264,7 +367,7 @@ export const exportBills = async (req, res, next) => {
 
         res.json({
             ok: true,
-            data: decorateBills(bills, activeReminders).map(formatBillExportRow),
+            data: decorateBills(bills, activeReminders, index).map(formatBillExportRow),
             total
         });
     } catch (error) {
@@ -284,11 +387,11 @@ export const exportSelectedBills = async (req, res, next) => {
             return res.json({ ok: true, data: [], total: 0 });
         }
 
-        const activeReminders = await getActiveReminders();
+        const { activeReminders, index } = await loadActiveReminderContext();
         const bills = await Bill.find({ _id: { $in: ids } })
             .sort({ billDate: -1, createdAt: -1 })
             .lean();
-        const data = decorateBills(bills, activeReminders).map(formatBillExportRow);
+        const data = decorateBills(bills, activeReminders, index).map(formatBillExportRow);
 
         res.json({ ok: true, data, total: data.length });
     } catch (error) {
@@ -358,21 +461,76 @@ export const updateBillStatus = async (req, res, next) => {
     }
 };
 
-/**
- * Per customer + per service reminder list.
- * A customer is due when the last bill for that service is at least
- * `reminderDays` old. Only services with a configured, active reminder
- * (uploaded or added manually) are included — reminders are never
- * auto-created from bills.
- */
-const buildReminderPipeline = (query = {}) => {
-    const match = { status: { $ne: "cancelled" } };
+/** Builds `{ $let: { vars: { idx }, in: value or null } }` for an in-memory map. */
+const arrayLookupExpr = (map, valueExpr) => {
+    if (!map || map.size === 0) return null;
+    const entries = [...map.entries()];
+    const keys = entries.map(([key]) => key);
+    const values = entries.map(([, value]) => value);
+    return {
+        $let: {
+            vars: { idx: { $indexOfArray: [keys, valueExpr] } },
+            in: {
+                $cond: [
+                    { $gte: ["$$idx", 0] },
+                    { $arrayElemAt: [values, "$$idx"] },
+                    null
+                ]
+            }
+        }
+    };
+};
 
-    // Service filter is matched by normalized key (ServiceReminder serviceKey).
-    const requestedKey = normalizeServiceKey(query.serviceKey || query.serviceName);
-    if (requestedKey) {
-        match.$expr = { $eq: [billServiceKeyExpr(), requestedKey] };
+const arrayLookupByKeyExpr = (keys, values, keyExpr) => ({
+    $let: {
+        vars: { idx: { $indexOfArray: [keys, keyExpr] } },
+        in: {
+            $cond: [
+                { $gte: ["$$idx", 0] },
+                { $arrayElemAt: [values, "$$idx"] },
+                null
+            ]
+        }
     }
+});
+
+/** Stored bill serviceKey when non-empty, otherwise null (falls back to name). */
+const storedBillServiceKeyExpr = () => ({
+    $let: {
+        vars: { stored: { $ifNull: ["$serviceKey", ""] } },
+        in: {
+            $cond: [
+                { $gt: [{ $strLenCP: "$$stored" }, 0] },
+                "$$stored",
+                null
+            ]
+        }
+    }
+});
+
+/**
+ * Resolves a bill to the canonical key of its matched active reminder using
+ * the index maps (no Mongo-side fuzzy logic needed).
+ */
+const resolvedBillServiceKeyExpr = (index) => {
+    const keyLookup = arrayLookupExpr(index?.byRawKey, storedBillServiceKeyExpr());
+    const nameLookup = arrayLookupExpr(index?.byServiceName, "$serviceName");
+    if (keyLookup && nameLookup) return { $ifNull: [keyLookup, nameLookup] };
+    return keyLookup || nameLookup || null;
+};
+
+/**
+ * Per customer + per service reminder pipeline.
+ * A customer is due when the last bill for that service is at least
+ * `reminderDays` old. Only ACTIVE reminders are included, matched by
+ * canonical/compact/fuzzy service name so variants group into one row.
+ */
+const buildReminderPipeline = (
+    query = {},
+    activeReminders = [],
+    index = emptyServiceIndex()
+) => {
+    const match = { status: { $ne: "cancelled" } };
 
     if (query.search && String(query.search).trim()) {
         const term = escapeRegex(String(query.search).trim());
@@ -391,17 +549,51 @@ const buildReminderPipeline = (query = {}) => {
         if (Object.keys(range).length) match.billDate = range;
     }
 
+    const { requested, reminder: targetReminder } = requestedReminder(query, activeReminders);
+    const resolvedExpr = resolvedBillServiceKeyExpr(index);
+
+    if (!resolvedExpr || activeReminders.length === 0) {
+        return [{ $match: { _id: { $in: [] } } }];
+    }
+
     const pipeline = [
         { $match: match },
+        { $addFields: { _resolvedServiceKey: resolvedExpr } }
+    ];
+
+    if (requested) {
+        if (!targetReminder) {
+            return [{ $match: { _id: { $in: [] } } }];
+        }
+        pipeline.push({
+            $match: { _resolvedServiceKey: reminderServiceKey(targetReminder) }
+        });
+    } else {
+        pipeline.push({ $match: { _resolvedServiceKey: { $ne: null } } });
+    }
+
+    // Active reminder values keyed by canonical serviceKey.
+    const reminderByKey = new Map();
+    for (const reminder of activeReminders) {
+        const key = reminderServiceKey(reminder);
+        if (!key || reminderByKey.has(key)) continue;
+        reminderByKey.set(key, reminder);
+    }
+    const entries = [...reminderByKey.entries()];
+    const reminderKeys = entries.map(([key]) => key);
+    const reminderDaysValues = entries.map(([, reminder]) => Number(reminder.reminderDays));
+    const reminderNameValues = entries.map(([, reminder]) => reminder.serviceName);
+
+    pipeline.push(
+        { $sort: { billDate: 1 } },
         {
             $group: {
                 _id: {
-                    serviceKey: billServiceKeyExpr(),
+                    serviceKey: "$_resolvedServiceKey",
                     phoneNo: "$phoneNo"
                 },
                 customerName: { $last: "$customerName" },
                 phoneNo: { $first: "$phoneNo" },
-                serviceName: { $last: "$serviceName" },
                 lastBillDate: { $max: "$billDate" },
                 visitCount: { $sum: 1 },
                 totalSpent: { $sum: "$amount" }
@@ -415,19 +607,14 @@ const buildReminderPipeline = (query = {}) => {
             }
         },
         {
-            $lookup: {
-                from: "servicereminders",
-                localField: "_id.serviceKey",
-                foreignField: "serviceKey",
-                as: "reminder"
+            $addFields: {
+                reminderDays: arrayLookupByKeyExpr(reminderKeys, reminderDaysValues, "$_id.serviceKey"),
+                serviceName: arrayLookupByKeyExpr(reminderKeys, reminderNameValues, "$_id.serviceKey")
             }
         },
-        // Inner join: only services with a configured reminder appear.
-        { $unwind: "$reminder" },
-        { $match: { "reminder.isActive": true } },
-        { $addFields: { reminderDays: "$reminder.reminderDays" } },
+        { $match: { reminderDays: { $ne: null } } },
         { $addFields: { isDue: { $gte: ["$daysSince", "$reminderDays"] } } }
-    ];
+    );
 
     const daysMin = parseInt(query.daysMin);
     const daysMax = parseInt(query.daysMax);
@@ -437,7 +624,7 @@ const buildReminderPipeline = (query = {}) => {
 
     const postMatch = {};
     if (Object.keys(daysMatch).length) postMatch.daysSince = daysMatch;
-    if (query.dueOnly === "true") postMatch.isDue = true;
+    if (query.dueOnly === "true" || query.dueOnly === "1") postMatch.isDue = true;
     if (Object.keys(postMatch).length) pipeline.push({ $match: postMatch });
 
     pipeline.push({ $sort: { daysSince: -1, customerName: 1 } });
@@ -465,7 +652,8 @@ export const getBillReminders = async (req, res, next) => {
         const limit = Math.min(MAX_PAGE_SIZE, Math.max(1, parseInt(req.query.limit) || 20));
         const skip = (page - 1) * limit;
 
-        const pipeline = buildReminderPipeline(req.query);
+        const { activeReminders, index } = await loadActiveReminderContext();
+        const pipeline = buildReminderPipeline(req.query, activeReminders, index);
         pipeline.push({
             $facet: {
                 data: [{ $skip: skip }, { $limit: limit }, { $project: REMINDER_PROJECTION }],
@@ -488,7 +676,8 @@ export const getBillReminders = async (req, res, next) => {
 
 export const exportBillReminders = async (req, res, next) => {
     try {
-        const pipeline = buildReminderPipeline(req.query);
+        const { activeReminders, index } = await loadActiveReminderContext();
+        const pipeline = buildReminderPipeline(req.query, activeReminders, index);
         pipeline.push({ $limit: MAX_EXPORT_ROWS }, { $project: REMINDER_PROJECTION });
 
         const data = await Bill.aggregate(pipeline);
@@ -501,7 +690,8 @@ export const exportBillReminders = async (req, res, next) => {
 /** Keys (phone + serviceKey) of every due row matching the filters. */
 export const getBillReminderKeys = async (req, res, next) => {
     try {
-        const pipeline = buildReminderPipeline(req.query);
+        const { activeReminders, index } = await loadActiveReminderContext();
+        const pipeline = buildReminderPipeline(req.query, activeReminders, index);
         pipeline.push(
             { $limit: MAX_EXPORT_ROWS },
             { $project: { _id: 0, phoneNo: 1, serviceKey: "$_id.serviceKey" } }
@@ -541,7 +731,8 @@ export const exportSelectedBillReminders = async (req, res, next) => {
             return res.json({ ok: true, data: [], total: 0 });
         }
 
-        const pipeline = buildReminderPipeline({});
+        const { activeReminders, index } = await loadActiveReminderContext();
+        const pipeline = buildReminderPipeline({}, activeReminders, index);
         pipeline.push(
             {
                 $match: {

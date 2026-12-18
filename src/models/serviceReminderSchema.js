@@ -1,10 +1,10 @@
 import mongoose from "mongoose";
 
 /**
- * One row per service found in the bills data.
- * serviceKey is the lower-cased / whitespace-collapsed service name and is
- * unique, so "Hair Cut", "hair cut" and "HAIR  CUT" can never create
- * duplicate reminder settings.
+ * Normalized service key (lower-case, punctuation -> spaces, filler words
+ * removed, collapsed spaces) and canonical ServiceReminder.serviceName.
+ * serviceKey is unique and canonicalized by normalizeServiceKey /
+ * reminderServiceKey so spelling/punctuation/filler variants never duplicate.
  */
 const serviceReminderSchema = new mongoose.Schema(
     {

@@ -23,8 +23,9 @@ const billSchema = new mongoose.Schema(
             required: true,
             trim: true
         },
-        // Normalized service name (lower-case, collapsed spaces) used to match
-        // bills with ServiceReminder rows reliably.
+        // Canonical service key (normalizeServiceKey: punctuation -> spaces,
+        // filler words removed, collapsed spaces) used to match bills with
+        // ServiceReminder rows reliably, incl. compact/fuzzy 90%+ variants.
         serviceKey: {
             type: String,
             trim: true,
