@@ -1,0 +1,216 @@
+import ServiceReminder from "../models/serviceReminderSchema.js";
+import { normalizeServiceKey, getBillServiceStats } from "./reminderService.js";
+import { parseCSV, parseExcel, normalizeHeader } from "./bulkImportService.js";
+import { logger } from "../config/logger.js";
+
+const DEFAULT_DAYS = 30;
+const MAX_DAYS = 3650;
+
+const HEADER_ALIASES = {
+    name: ["name", "service name", "servicename", "service", "services", "service type", "servicetype"],
+    days: [
+        "days",
+        "day",
+        "reminder days",
+        "reminderdays",
+        "remind days",
+        "remind after",
+        "remind after days",
+        "reminder after",
+        "reminder after days",
+        "reminder in days",
+        "interval days",
+        "interval"
+    ]
+};
+
+const ALIAS_LOOKUP = (() => {
+    const lookup = new Map();
+    for (const [field, aliases] of Object.entries(HEADER_ALIASES)) {
+        for (const alias of aliases) lookup.set(alias, field);
+    }
+    return lookup;
+})();
+
+/** Maps arbitrary spreadsheet headers onto { name, days }. */
+export function normalizeReminderRecord(record) {
+    const mapped = {};
+    for (const [key, value] of Object.entries(record || {})) {
+        const field = ALIAS_LOOKUP.get(normalizeHeader(key));
+        if (!field) continue;
+        if (mapped[field] === undefined || mapped[field] === "") mapped[field] = value;
+    }
+    return mapped;
+}
+
+/**
+ * Days may be blank (optional), or values like 30 / "30" / "30 days".
+ * Returns { days, error }: days is null when blank.
+ */
+export function parseReminderDays(value) {
+    if (value === null || value === undefined) return { days: null, error: null };
+    const text = String(value).trim();
+    if (!text) return { days: null, error: null };
+
+    const match = text.replace(/,/g, "").match(/-?\d+(\.\d+)?/);
+    if (!match) return { days: null, error: `Invalid days value "${text}"` };
+
+    const number = Number(match[0]);
+    if (!Number.isFinite(number) || number < 1 || number > MAX_DAYS) {
+        return { days: null, error: `Days must be between 1 and ${MAX_DAYS}` };
+    }
+    return { days: Math.round(number), error: null };
+}
+
+export function parseReminderFile(buffer, extension) {
+    const ext = String(extension || "").toLowerCase();
+    if (ext === "csv") return parseCSV(buffer);
+    if (ext === "xlsx" || ext === "xls") return parseExcel(buffer);
+    return null;
+}
+
+function validateRow(rawRecord, index) {
+    const record = normalizeReminderRecord(rawRecord);
+    const errors = [];
+
+    const name = String(record.name ?? "").trim();
+    if (!name) errors.push("Missing service name");
+
+    const { days, error: daysError } = parseReminderDays(record.days);
+    if (daysError) errors.push(daysError);
+
+    return {
+        row: index + 1,
+        raw: rawRecord,
+        errors,
+        serviceName: name,
+        serviceKey: normalizeServiceKey(name),
+        days
+    };
+}
+
+/**
+ * Bulk import reminder settings (Name, Days).
+ *
+ * - New name                 -> created (blank Days = 30)
+ * - Existing name + Days     -> days updated (never a duplicate)
+ * - Existing name + blank    -> left untouched, counted as skipped
+ * - Duplicate names in file  -> first row wins, later rows skipped
+ * - New rows get bill stats  -> inactive automatically when the service has no bills
+ */
+export async function processReminderImport(records) {
+    if (!Array.isArray(records) || records.length === 0) {
+        return { totalRecords: 0, imported: 0, updated: 0, failed: 0, skipped: 0, duplicates: [], errors: [] };
+    }
+
+    const evaluated = records.map((record, index) => validateRow(record, index));
+    const errors = [];
+    let failed = 0;
+
+    // First occurrence of a service name in the file wins.
+    const seenKeys = new Set();
+    const rows = [];
+    const skippedNames = [];
+
+    for (const row of evaluated) {
+        if (row.errors.length > 0) {
+            failed += 1;
+            errors.push({ row: row.row, data: row.raw, errors: row.errors });
+            continue;
+        }
+        if (seenKeys.has(row.serviceKey)) {
+            skippedNames.push(row.serviceName);
+            continue;
+        }
+        seenKeys.add(row.serviceKey);
+        rows.push(row);
+    }
+
+    let updated = 0;
+    const newRows = [];
+
+    if (rows.length > 0) {
+        const existing = await ServiceReminder.find({
+            serviceKey: { $in: rows.map((row) => row.serviceKey) }
+        }).select("_id serviceKey reminderDays");
+        const existingByKey = new Map(existing.map((reminder) => [reminder.serviceKey, reminder]));
+
+        const updateOps = [];
+        for (const row of rows) {
+            const current = existingByKey.get(row.serviceKey);
+            if (!current) {
+                newRows.push({ ...row, days: row.days ?? DEFAULT_DAYS });
+                continue;
+            }
+            if (row.days !== null && row.days !== current.reminderDays) {
+                updateOps.push({
+                    updateOne: {
+                        filter: { _id: current._id },
+                        update: { $set: { reminderDays: row.days } }
+                    }
+                });
+                updated += 1;
+            } else {
+                skippedNames.push(row.serviceName);
+            }
+        }
+
+        if (updateOps.length > 0) {
+            await ServiceReminder.bulkWrite(updateOps, { ordered: false });
+        }
+    }
+
+    let imported = 0;
+    if (newRows.length > 0) {
+        const statsByKey = new Map(
+            (await getBillServiceStats()).map((service) => [service.serviceKey, service])
+        );
+
+        const docs = newRows.map((row) => {
+            const stats = statsByKey.get(row.serviceKey);
+            const hasBills = Boolean(stats && stats.billCount > 0);
+            return {
+                serviceName: row.serviceName,
+                serviceKey: row.serviceKey,
+                reminderDays: row.days,
+                isActive: hasBills,
+                autoInactive: !hasBills,
+                billCount: stats?.billCount || 0,
+                lastBillDate: stats?.lastBillDate || null
+            };
+        });
+
+        try {
+            const inserted = await ServiceReminder.insertMany(docs, { ordered: false });
+            imported = inserted.length;
+        } catch (error) {
+            if (Array.isArray(error.insertedDocs)) {
+                imported = error.insertedDocs.length;
+            }
+            const writeErrors = Array.isArray(error.writeErrors) ? error.writeErrors : [];
+            for (const writeError of writeErrors) {
+                const index = writeError.index ?? 0;
+                failed += 1;
+                errors.push({
+                    row: newRows[index]?.row ?? index + 1,
+                    data: newRows[index] ? { Name: newRows[index].serviceName, Days: newRows[index].days } : null,
+                    errors: [writeError.errmsg || "Insert failed"]
+                });
+            }
+            if (writeErrors.length === 0) {
+                logger.error("Reminder bulk insert error:", error.message);
+                throw error;
+            }
+        }
+    }
+
+    return {
+        totalRecords: records.length,
+        imported,
+        updated,
+        failed,
+        skipped: skippedNames.length,
+        duplicates: [...new Set(skippedNames)],
+        errors
+    };
+}

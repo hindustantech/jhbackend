@@ -1,6 +1,5 @@
 import Bill from "../models/billSchema.js";
 import ServiceReminder from "../models/serviceReminderSchema.js";
-import { logger } from "../config/logger.js";
 
 /** "  Hair  Cut " -> "hair cut" */
 export const normalizeServiceKey = (name) =>
@@ -53,64 +52,58 @@ export async function getBillServiceStats() {
 }
 
 /**
- * Pull the distinct service names out of the bills collection and make sure
- * every one of them has a reminder configuration row.
+ * Refresh bill counts / dates on reminder rows that ALREADY EXIST.
+ * Never creates a reminder: rows only come from the bulk upload or manual add.
  *
- * - New service   -> created with the default 30 days and isActive: true
- * - Known service -> billCount / lastBillDate refreshed, isActive: true
- * - Service with no (non-cancelled) bills -> isActive: false. The row is kept
- *   so a configured reminderDays value is not lost if the service comes back.
+ * - Existing row with bills data   -> billCount / lastBillDate updated;
+ *                                     auto-deactivated rows are re-activated
+ * - Existing row with no bills data -> auto-deactivated (manual pauses are kept)
  */
-export async function syncRemindersFromBills() {
+export async function refreshReminderStats() {
     const services = await getBillServiceStats();
-    const keys = services.map((service) => service.serviceKey);
+    const statsByKey = new Map(services.map((service) => [service.serviceKey, service]));
 
-    // Reactivate only the rows that were deactivated automatically.
-    if (keys.length > 0) {
-        await ServiceReminder.updateMany(
-            { serviceKey: { $in: keys }, autoInactive: true },
-            { $set: { isActive: true, autoInactive: false } }
-        );
-    }
+    const reminders = await ServiceReminder.find().select(
+        "_id serviceKey lastBillDate isActive autoInactive"
+    );
+    const operations = [];
+    let deactivated = 0;
 
-    if (services.length > 0) {
-        const operations = services.map((service) => ({
-            updateOne: {
-                filter: { serviceKey: service.serviceKey },
-                update: {
-                    $set: {
-                        serviceName: service.serviceName,
-                        billCount: service.billCount,
-                        lastBillDate: service.lastBillDate
-                    },
-                    $setOnInsert: { reminderDays: 30, isActive: true, autoInactive: false }
-                },
-                upsert: true
+    for (const reminder of reminders) {
+        const stats = statsByKey.get(reminder.serviceKey);
+        const update = { billCount: stats ? stats.billCount : 0 };
+
+        if (stats) {
+            update.lastBillDate = stats.lastBillDate;
+            if (reminder.autoInactive) {
+                update.isActive = true;
+                update.autoInactive = false;
             }
-        }));
-
-        try {
-            await ServiceReminder.bulkWrite(operations, { ordered: false });
-        } catch (error) {
-            // A concurrent import can race on the unique index; the next sync fixes it.
-            if (error.code !== 11000) {
-                logger.error("syncRemindersFromBills bulkWrite error:", error);
-                throw error;
+        } else {
+            update.lastBillDate = reminder.lastBillDate || null;
+            if (reminder.isActive) {
+                update.isActive = false;
+                update.autoInactive = true;
+                deactivated += 1;
             }
         }
+
+        operations.push({
+            updateOne: { filter: { _id: reminder._id }, update: { $set: update } }
+        });
     }
 
-    const deactivated = await ServiceReminder.updateMany(
-        { serviceKey: { $nin: keys }, isActive: true },
-        { $set: { isActive: false, autoInactive: true, billCount: 0 } }
-    );
+    if (operations.length > 0) {
+        await ServiceReminder.bulkWrite(operations, { ordered: false });
+    }
 
-    const total = await ServiceReminder.countDocuments();
-    return {
-        total,
-        active: keys.length,
-        deactivated: deactivated.modifiedCount || 0
-    };
+    const [total, active, inactive] = await Promise.all([
+        ServiceReminder.countDocuments(),
+        ServiceReminder.countDocuments({ isActive: true }),
+        ServiceReminder.countDocuments({ isActive: false })
+    ]);
+
+    return { total, active, inactive, deactivated };
 }
 
 /** Bill count + latest bill date for a single service name. */

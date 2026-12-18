@@ -4,7 +4,7 @@ import {
     createReminder,
     updateReminder,
     deleteReminder,
-    seedReminders
+    importReminders
 } from "../controllers/reminderController.js";
 import { protect } from "../middleware/authMiddleware.js";
 import { authorize } from "../middleware/authorizationMiddleware.js";
@@ -13,7 +13,7 @@ const router = express.Router();
 
 router.get("/", protect, authorize("bills:manage"), listReminders);
 router.post("/", protect, authorize("bills:manage"), createReminder);
-router.post("/seed", protect, authorize("bills:manage"), seedReminders);
+router.post("/import", protect, authorize("bills:manage"), importReminders);
 router.put("/:id", protect, authorize("bills:manage"), updateReminder);
 router.delete("/:id", protect, authorize("bills:manage"), deleteReminder);
 

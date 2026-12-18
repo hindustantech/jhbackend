@@ -1,6 +1,6 @@
 import { uploadSpreadsheet } from "../middleware/spreadsheetUpload.js";
 import { parseCSV, parseExcel, processImport } from "../services/bulkImportService.js";
-import { getBillServiceStats, syncRemindersFromBills } from "../services/reminderService.js";
+import { getBillServiceStats, refreshReminderStats } from "../services/reminderService.js";
 import Bill from "../models/billSchema.js";
 import { logger } from "../config/logger.js";
 
@@ -191,7 +191,7 @@ export const deleteBill = async (req, res, next) => {
     try {
         const bill = await Bill.findByIdAndDelete(req.params.id);
         if (!bill) return res.status(404).json({ ok: false, message: "Bill not found" });
-        await syncRemindersFromBills().catch((error) => logger.error("Reminder sync after delete failed:", error.message));
+        await refreshReminderStats().catch((error) => logger.error("Reminder stats refresh after delete failed:", error.message));
         res.json({ ok: true, message: "Bill deleted" });
     } catch (error) {
         next(error);
@@ -206,7 +206,7 @@ export const updateBillStatus = async (req, res, next) => {
         }
         const bill = await Bill.findByIdAndUpdate(req.params.id, { status }, { new: true });
         if (!bill) return res.status(404).json({ ok: false, message: "Bill not found" });
-        await syncRemindersFromBills().catch((error) => logger.error("Reminder sync after status change failed:", error.message));
+        await refreshReminderStats().catch((error) => logger.error("Reminder stats refresh after status change failed:", error.message));
         res.json({ ok: true, data: bill });
     } catch (error) {
         next(error);
@@ -216,7 +216,9 @@ export const updateBillStatus = async (req, res, next) => {
 /**
  * Per customer + per service reminder list.
  * A customer is due when the last bill for that service is at least
- * `reminderDays` old (configured in ServiceReminder).
+ * `reminderDays` old. Only services with a configured, active reminder
+ * (uploaded or added manually) are included — reminders are never
+ * auto-created from bills.
  */
 const buildReminderPipeline = (query = {}) => {
     const match = { status: { $ne: "cancelled" } };
@@ -248,7 +250,25 @@ const buildReminderPipeline = (query = {}) => {
         {
             $group: {
                 _id: {
-                    serviceKey: { $toLower: { $trim: { input: "$serviceName" } } },
+                    serviceKey: {
+                        $toLower: {
+                            $trim: {
+                                input: {
+                                    $replaceAll: {
+                                        input: {
+                                            $replaceAll: {
+                                                input: { $replaceAll: { input: "$serviceName", find: "  ", replacement: " " } },
+                                                find: "  ",
+                                                replacement: " "
+                                            }
+                                        },
+                                        find: "  ",
+                                        replacement: " "
+                                    }
+                                }
+                            }
+                        }
+                    },
                     phoneNo: "$phoneNo"
                 },
                 customerName: { $last: "$customerName" },
@@ -274,13 +294,10 @@ const buildReminderPipeline = (query = {}) => {
                 as: "reminder"
             }
         },
-        { $unwind: { path: "$reminder", preserveNullAndEmptyArrays: true } },
-        {
-            $addFields: {
-                reminderDays: { $ifNull: ["$reminder.reminderDays", 30] },
-                reminderActive: { $ifNull: ["$reminder.isActive", true] }
-            }
-        },
+        // Inner join: only services with a configured reminder appear.
+        { $unwind: "$reminder" },
+        { $match: { "reminder.isActive": true } },
+        { $addFields: { reminderDays: "$reminder.reminderDays" } },
         { $addFields: { isDue: { $gte: ["$daysSince", "$reminderDays"] } } }
     ];
 
@@ -293,7 +310,6 @@ const buildReminderPipeline = (query = {}) => {
     const postMatch = {};
     if (Object.keys(daysMatch).length) postMatch.daysSince = daysMatch;
     if (query.dueOnly === "true") postMatch.isDue = true;
-    if (query.includeInactive !== "true") postMatch.reminderActive = true;
     if (Object.keys(postMatch).length) pipeline.push({ $match: postMatch });
 
     pipeline.push({ $sort: { daysSince: -1, customerName: 1 } });

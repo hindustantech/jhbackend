@@ -2,12 +2,11 @@ import { parse } from "csv-parse/sync";
 import xlsx from "xlsx";
 import Bill from "../models/billSchema.js";
 import { logger } from "../config/logger.js";
-import { syncRemindersFromBills } from "./reminderService.js";
 
 const VALID_STATUSES = ["pending", "paid", "overdue", "cancelled"];
 
 /** lower-case, collapse separators so "Phone No." / "phone_no" / "Phone No " match. */
-const normalizeHeader = (key) =>
+export const normalizeHeader = (key) =>
     String(key || "")
         .replace(/\uFEFF/g, "")
         .trim()
@@ -166,8 +165,7 @@ export async function processImport(records) {
             failed: 0,
             skipped: 0,
             duplicates: [],
-            errors: [],
-            reminders: { total: 0, active: 0, deactivated: 0 }
+            errors: []
         };
     }
 
@@ -235,23 +233,12 @@ export async function processImport(records) {
         }
     }
 
-    // Keep reminder settings in step with the freshly imported services.
-    let reminders = { total: 0, active: 0, deactivated: 0 };
-    if (inserted.length > 0) {
-        try {
-            reminders = await syncRemindersFromBills();
-        } catch (error) {
-            logger.error("Reminder sync after import failed:", error.message);
-        }
-    }
-
     return {
         totalRecords: records.length,
         imported: inserted.length,
         failed: validationFailures + insertFailures,
         skipped: skippedBillIds.length,
         duplicates: [...new Set(skippedBillIds)],
-        errors: rowErrors,
-        reminders
+        errors: rowErrors
     };
 }

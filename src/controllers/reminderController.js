@@ -1,5 +1,8 @@
 import ServiceReminder from "../models/serviceReminderSchema.js";
-import { normalizeServiceKey, syncRemindersFromBills, getServiceBillStats } from "../services/reminderService.js";
+import { normalizeServiceKey, refreshReminderStats, getServiceBillStats } from "../services/reminderService.js";
+import { parseReminderFile, processReminderImport } from "../services/reminderImportService.js";
+import { uploadSpreadsheet } from "../middleware/spreadsheetUpload.js";
+import { logger } from "../config/logger.js";
 
 const parseDays = (value) => {
     const days = Number(value);
@@ -9,8 +12,9 @@ const parseDays = (value) => {
 
 export const listReminders = async (req, res, next) => {
     try {
+        // Refresh bill counts on existing rows only — never creates reminders.
         if (req.query.sync !== "false") {
-            await syncRemindersFromBills();
+            await refreshReminderStats();
         }
 
         const filter = {};
@@ -28,7 +32,7 @@ export const listReminders = async (req, res, next) => {
             ServiceReminder.countDocuments({ isActive: false })
         ]);
 
-        res.json({ ok: true, data, total, summary: { total, active, inactive } });
+        res.json({ ok: true, data, total, summary: { total: await ServiceReminder.countDocuments(), active, inactive } });
     } catch (error) {
         next(error);
     }
@@ -156,14 +160,37 @@ export const deleteReminder = async (req, res, next) => {
     }
 };
 
-/** Idempotent: creates a reminder row for every service that has bills. */
-export const seedReminders = async (req, res, next) => {
+/**
+ * Bulk upload reminder settings: spreadsheet with "Name" and optional "Days".
+ * Existing names are never duplicated: their days are updated when provided.
+ */
+export const importReminders = async (req, res, next) => {
     try {
-        const result = await syncRemindersFromBills();
-        res.json({
-            ok: true,
-            message: `Synced ${result.active} service(s) from bills. ${result.deactivated} inactive without data.`,
-            data: result
+        uploadSpreadsheet(req, res, async (err) => {
+            if (err) {
+                return res.status(400).json({ ok: false, message: err.message });
+            }
+            if (!req.file) {
+                return res.status(400).json({ ok: false, message: "No file uploaded. Attach a CSV or Excel file with Name and Days columns." });
+            }
+
+            try {
+                const ext = req.file.originalname.split(".").pop().toLowerCase();
+                if (!["csv", "xlsx", "xls"].includes(ext)) {
+                    return res.status(400).json({ ok: false, message: "Unsupported file format. Use CSV or Excel (.csv, .xlsx, .xls)." });
+                }
+
+                const records = parseReminderFile(req.file.buffer, ext);
+                if (!records || records.length === 0) {
+                    return res.status(400).json({ ok: false, message: "The file is empty or has no data rows" });
+                }
+
+                const result = await processReminderImport(records);
+                res.json({ ok: true, data: result });
+            } catch (serviceErr) {
+                logger.error("Reminder import processing error:", serviceErr);
+                res.status(500).json({ ok: false, message: serviceErr.message || "Reminder import failed" });
+            }
         });
     } catch (error) {
         next(error);
