@@ -11,8 +11,8 @@ import { authorize } from '../middleware/authorizationMiddleware.js';
 const router = express.Router();
 
 router.post('/', protect, authorize("packages:manage"), createOrUpdatePackage);
-router.get('/', protect, authorize("dashboard:view", "packages:manage"), getPackages);
-router.get('/:id', protect, authorize("dashboard:view", "packages:manage"), getPackageById);
+router.get('/', getPackages);
+router.get('/:id', getPackageById);
 router.delete('/:id', protect, authorize("packages:manage"), deletePackage);
 
 export default router;
