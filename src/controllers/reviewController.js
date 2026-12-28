@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Review from "../models/reviewSchema.js";
 import Emp from "../models/empSchema.js";
 import { sendWhatsAppTemplate } from "../services/whatsappService.js";
@@ -117,6 +118,7 @@ export const createReview = async (req, res, next) => {
             employeeCategories: validatedEmpCategories,
             specialData: specialData || {},
             reviewerName: reviewerName || "",
+            active: false,
             ipAddress: req.ip || req.connection?.remoteAddress || "",
             userAgent: req.headers["user-agent"] || ""
         });
@@ -167,7 +169,9 @@ export const getCustomerReviews = async (req, res, next) => {
 
         const normalizedPhone = normalizePhone(phone);
 
-        const reviews = await Review.find({ phone: normalizedPhone, active: true })
+        // Admin-only lookup: return the customer's full review history,
+        // including reviews that are still hidden from the website.
+        const reviews = await Review.find({ phone: normalizedPhone })
             .sort({ createdAt: -1 })
             .populate("empId", "name phone role specialization")
             .populate("employees.empId", "name phone role specialization");
@@ -257,25 +261,29 @@ export const getEmployeeReviews = async (req, res, next) => {
     }
 };
 
+const buildReviewFilter = (query) => {
+    const filter = {};
+    if (query.rating) {
+        filter.rating = parseInt(query.rating);
+    }
+    if (query.startDate || query.endDate) {
+        filter.createdAt = {};
+        if (query.startDate) filter.createdAt.$gte = new Date(query.startDate);
+        if (query.endDate) filter.createdAt.$lte = new Date(query.endDate);
+    }
+    if (query.active !== undefined && query.active !== "") {
+        filter.active = query.active === "true";
+    }
+    return filter;
+};
+
 export const getAllReviews = async (req, res, next) => {
     try {
         const page = parseInt(req.query.page) || 1;
         const limit = parseInt(req.query.limit) || 20;
         const skip = (page - 1) * limit;
 
-        const filter = {};
-        if (req.query.rating) {
-            filter.rating = parseInt(req.query.rating);
-        }
-        if (req.query.startDate) {
-            filter.createdAt = { ...filter.createdAt, $gte: new Date(req.query.startDate) };
-        }
-        if (req.query.endDate) {
-            filter.createdAt = { ...filter.createdAt, $lte: new Date(req.query.endDate) };
-        }
-        if (req.query.active !== undefined) {
-            filter.active = req.query.active === "true";
-        }
+        const filter = buildReviewFilter(req.query);
 
         const [reviews, total] = await Promise.all([
             Review.find(filter)
@@ -297,6 +305,51 @@ export const getAllReviews = async (req, res, next) => {
                 total,
                 pages: Math.ceil(total / limit)
             }
+        });
+    } catch (error) {
+        next(error);
+    }
+};
+
+// Ids of every review matching the current filters (used for "select all filtered").
+export const getReviewIds = async (req, res, next) => {
+    try {
+        const filter = buildReviewFilter(req.query);
+        const reviews = await Review.find(filter).select("_id").lean();
+        res.json({ ok: true, data: reviews.map((r) => r._id) });
+    } catch (error) {
+        next(error);
+    }
+};
+
+// Show / hide many reviews at once (admin side).
+export const bulkUpdateReviewActive = async (req, res, next) => {
+    try {
+        const { ids, active } = req.body;
+
+        if (!Array.isArray(ids) || ids.length === 0) {
+            return res.status(400).json({ ok: false, message: "Select at least one review" });
+        }
+        if (typeof active !== "boolean") {
+            return res.status(400).json({ ok: false, message: "active must be true or false" });
+        }
+        if (ids.length > 1000) {
+            return res.status(400).json({ ok: false, message: "Cannot update more than 1000 reviews at once" });
+        }
+        const invalidIds = ids.filter((id) => !mongoose.Types.ObjectId.isValid(id));
+        if (invalidIds.length > 0) {
+            return res.status(400).json({ ok: false, message: "One or more review ids are invalid" });
+        }
+
+        const result = await Review.updateMany(
+            { _id: { $in: ids } },
+            { $set: { active } }
+        );
+
+        res.json({
+            ok: true,
+            message: `${result.matchedCount} review(s) ${active ? "shown on website" : "hidden from website"}`,
+            data: { matched: result.matchedCount, modified: result.modifiedCount, active }
         });
     } catch (error) {
         next(error);

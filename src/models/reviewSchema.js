@@ -84,9 +84,10 @@ const reviewSchema = new mongoose.Schema(
             type: String,
             default: ""
         },
+        // Reviews stay hidden on the website until an admin shows them.
         active: {
             type: Boolean,
-            default: true
+            default: false
         }
     },
     { timestamps: true }
