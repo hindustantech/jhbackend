@@ -26,6 +26,15 @@ const serviceSchema = new mongoose.Schema(
             trim: true
         },
 
+        // SEO-friendly URL segment: /services/<slug>
+        slug: {
+            type: String,
+            trim: true,
+            lowercase: true,
+            unique: true,
+            sparse: true
+        },
+
         serviceDescription: {
             type: String,
             required: true

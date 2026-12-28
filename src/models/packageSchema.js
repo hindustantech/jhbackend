@@ -30,6 +30,15 @@ const packageSchema = new mongoose.Schema(
             trim: true
         },
 
+        // SEO-friendly URL segment: /packages/<slug>
+        slug: {
+            type: String,
+            trim: true,
+            lowercase: true,
+            unique: true,
+            sparse: true
+        },
+
         packageDetails: {
             type: String,
             required: true

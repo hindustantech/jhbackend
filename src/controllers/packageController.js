@@ -1,6 +1,7 @@
 
 import PackageModel from '../models/packageSchema.js';
 import Category from '../models/categorySchema.js';
+import { resolveSlug, ensureSlug, ensureSlugs, findByIdOrSlug } from '../utils/slug.js';
 
 
 
@@ -19,7 +20,8 @@ export const createOrUpdatePackage = async (req, res) => {
             discountedPrice,
             servicesIncluded,
             category,
-            summary
+            summary,
+            slug
         } = req.body;
 
         /* ---------- Basic Validation ---------- */
@@ -77,9 +79,19 @@ export const createOrUpdatePackage = async (req, res) => {
             });
         }
 
+        /* ---------- URL slug ---------- */
+        // Sanitized explicit slug, or derived from the name on create.
+        // On update the existing slug is kept unless a new one is provided.
+        const resolvedSlug = await resolveSlug(PackageModel, {
+            requestedSlug: slug,
+            name: packageName,
+            excludeId: id || null
+        });
+
         /* ---------- Payload ---------- */
         const payload = {
             packageName: packageName.trim(),
+            slug: resolvedSlug,
             packageDetails,
             packageDuration,
             originalPrice,
@@ -94,7 +106,8 @@ export const createOrUpdatePackage = async (req, res) => {
 
         if (id) {
             pack = await PackageModel.findByIdAndUpdate(id, payload, {
-                new: true
+                new: true,
+                runValidators: true
             });
 
             if (!pack) {
@@ -121,6 +134,12 @@ export const createOrUpdatePackage = async (req, res) => {
 
     } catch (err) {
         console.error('createOrUpdatePackage:', err.message);
+        if (err?.code === 11000) {
+            return res.status(409).json({
+                ok: false,
+                message: 'That URL slug is already in use. Please try another one.'
+            });
+        }
         return res.status(500).json({
             ok: false,
             message: 'Server error',
@@ -155,6 +174,9 @@ export const getPackages = async (req, res) => {
             PackageModel.countDocuments(query)
         ]);
 
+        // Old records created before slugs existed get one lazily.
+        await ensureSlugs(PackageModel, packages, 'packageName');
+
         res.status(200).json({
             ok: true,
             data: packages,
@@ -178,15 +200,17 @@ export const getPackages = async (req, res) => {
 
 export const getPackageById = async (req, res) => {
     try {
+        // Accepts either the Mongo _id (legacy links) or the SEO slug.
         const { id } = req.params;
 
-        const pack = await PackageModel.findById(id);
+        let pack = await findByIdOrSlug(PackageModel, id);
         if (!pack) {
             return res.status(404).json({
                 ok: false,
                 message: 'Package not found'
             });
         }
+        pack = await ensureSlug(PackageModel, pack, 'packageName');
 
         res.json({ ok: true, data: pack });
     } catch (err) {

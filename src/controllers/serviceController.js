@@ -3,6 +3,7 @@ import Service from '../models/serviceSchema.js';
 import { parsePagination, buildSearchQuery } from '../utils/apiHelpers.js';
 import { uploadToCloudinary } from '../middleware/upload.js';
 import cloudinary from '../config/cloudinary.js';
+import { resolveSlug, ensureSlug, ensureSlugs, findByIdOrSlug } from '../utils/slug.js';
 
 /**
  * Create or Update Service.
@@ -18,7 +19,8 @@ export const createOrUpdateService = async (req, res) => {
             serviceDuration,
             subServices,
             discount,
-            isActive
+            isActive,
+            slug
         } = req.body;
 
         // Basic validation
@@ -26,8 +28,16 @@ export const createOrUpdateService = async (req, res) => {
             return res.status(400).json({ ok: false, message: 'serviceName, serviceDescription and serviceDuration are required.' });
         }
 
+        // URL slug: sanitized explicit slug, or derived from the name (kept stable on updates).
+        const resolvedSlug = await resolveSlug(Service, {
+            requestedSlug: slug,
+            name: serviceName,
+            excludeId: id || null
+        });
+
         const payload = {
             serviceName: serviceName.trim(),
+            slug: resolvedSlug,
             serviceDescription,
             whatIncluded: Array.isArray(whatIncluded) ? whatIncluded : (whatIncluded ? [whatIncluded] : []),
             serviceDuration,
@@ -61,6 +71,9 @@ export const createOrUpdateService = async (req, res) => {
         }
     } catch (err) {
         console.error('createOrUpdateService error', err);
+        if (err?.code === 11000) {
+            return res.status(409).json({ ok: false, message: 'That URL slug is already in use. Please try another one.' });
+        }
         return res.status(500).json({ ok: false, message: 'Server error', error: err.message });
     }
 };
@@ -82,6 +95,9 @@ export const getServices = async (req, res) => {
             Service.countDocuments(search)
         ]);
 
+        // Old records created before slugs existed get one lazily.
+        await ensureSlugs(Service, items, 'serviceName');
+
         return res.json({
             ok: true,
             page,
@@ -98,9 +114,11 @@ export const getServices = async (req, res) => {
 
 export const getServiceById = async (req, res) => {
     try {
+        // Accepts either the Mongo _id (legacy links) or the SEO slug.
         const { id } = req.params;
-        const service = await Service.findById(id);
+        let service = await findByIdOrSlug(Service, id);
         if (!service) return res.status(404).json({ ok: false, message: 'Service not found' });
+        service = await ensureSlug(Service, service, 'serviceName');
         return res.json({ ok: true, data: service });
     } catch (err) {
         console.error('getServiceById', err);

@@ -11,7 +11,8 @@
     "fix:empids": "node src/scripts/fixEmpIds.js",
     "reminders:activate": "node src/scripts/activateReminders.js",
     "reminders:rekey": "node src/scripts/rekeyReminders.js",
-    "bills:servicekeys": "node src/scripts/backfillBillServiceKeys.js"
+    "bills:servicekeys": "node src/scripts/backfillBillServiceKeys.js",
+    "slugs:backfill": "node src/scripts/backfillSlugs.js"
   },
   "keywords": [],
   "author": "",
