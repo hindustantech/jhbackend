@@ -75,6 +75,25 @@ const packageSchema = new mongoose.Schema(
         summary: {
             type: String,
             trim: true
+        },
+
+        // Optional per-package SEO overrides (leave blank to auto-generate on the site).
+        seoTitle: {
+            type: String,
+            trim: true,
+            default: ""
+        },
+
+        seoDescription: {
+            type: String,
+            trim: true,
+            default: ""
+        },
+
+        seoOgDescription: {
+            type: String,
+            trim: true,
+            default: ""
         }
     },
     { timestamps: true }

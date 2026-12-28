@@ -21,7 +21,10 @@ export const createOrUpdatePackage = async (req, res) => {
             servicesIncluded,
             category,
             summary,
-            slug
+            slug,
+            seoTitle,
+            seoDescription,
+            seoOgDescription
         } = req.body;
 
         /* ---------- Basic Validation ---------- */
@@ -98,7 +101,10 @@ export const createOrUpdatePackage = async (req, res) => {
             discountedPrice,
             servicesIncluded: normalizedServices,
             category,
-            summary: summary?.trim() || ''
+            summary: summary?.trim() || '',
+            seoTitle: String(seoTitle || '').trim(),
+            seoDescription: String(seoDescription || '').trim(),
+            seoOgDescription: String(seoOgDescription || '').trim()
         };
 
         /* ---------- CREATE / UPDATE ---------- */

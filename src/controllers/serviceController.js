@@ -20,7 +20,10 @@ export const createOrUpdateService = async (req, res) => {
             subServices,
             discount,
             isActive,
-            slug
+            slug,
+            seoTitle,
+            seoDescription,
+            seoOgDescription
         } = req.body;
 
         // Basic validation
@@ -43,7 +46,10 @@ export const createOrUpdateService = async (req, res) => {
             serviceDuration,
             subServices: Array.isArray(subServices) ? subServices : (subServices ? [subServices] : []),
             discount: Number(discount) || 0,
-            isActive: isActive !== undefined ? (isActive === true || isActive === 'true') : true
+            isActive: isActive !== undefined ? (isActive === true || isActive === 'true') : true,
+            seoTitle: String(seoTitle || '').trim(),
+            seoDescription: String(seoDescription || '').trim(),
+            seoOgDescription: String(seoOgDescription || '').trim()
         };
 
         if (req.file) {

@@ -76,6 +76,25 @@ const serviceSchema = new mongoose.Schema(
             default: true
         },
 
+        // Optional per-service SEO overrides (leave blank to auto-generate on the site).
+        seoTitle: {
+            type: String,
+            trim: true,
+            default: ""
+        },
+
+        seoDescription: {
+            type: String,
+            trim: true,
+            default: ""
+        },
+
+        seoOgDescription: {
+            type: String,
+            trim: true,
+            default: ""
+        },
+
         subServices: [subServiceSchema]
     },
     { timestamps: true }
